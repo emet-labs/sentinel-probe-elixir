@@ -72,17 +72,33 @@ defmodule Sentinel.Probe.SDK.ConformanceSequenceCompletenessTest do
     Map.merge(world, %{sequence: sequence, heartbeat: start_heartbeat(world, sequence)})
   end
 
+  # The Allocate half of a hook entry an earlier `attempt` step already counted.
+  defp step(
+         world,
+         %{"op" => "allocate_pending", "expect" => %{"epoch" => epoch, "number" => number}},
+         where
+       ) do
+    assert Sequence.allocate(world.sequence) == {:ok, %{epoch: uint(epoch), number: uint(number)}},
+           where
+
+    world
+  end
+
   defp step(world, %{"op" => "allocate"} = step, where) do
     case step do
       %{"expect_error" => code} ->
-        assert {:error, %SequenceError{code: ^code}} = Sequence.allocate(world.sequence), where
+        assert {:error, %SequenceError{code: ^code}} = hook_entry(world), where
 
       %{"expect" => %{"epoch" => epoch, "number" => number}} ->
-        assert Sequence.allocate(world.sequence) ==
-                 {:ok, %{epoch: uint(epoch), number: uint(number)}},
-               where
+        assert hook_entry(world) == {:ok, %{epoch: uint(epoch), number: uint(number)}}, where
     end
 
+    world
+  end
+
+  # A hook entry that fails before allocation: counted (C1), no slot.
+  defp step(world, %{"op" => "attempt"}, where) do
+    assert :ok = Sequence.note_attempt(world.sequence), where
     world
   end
 
@@ -208,6 +224,8 @@ defmodule Sentinel.Probe.SDK.ConformanceSequenceCompletenessTest do
       assert Int128.to_int(time.nanoseconds) == uint(want[key]), "#{where} #{key}"
     end
 
+    assert_chain(decoded, want, where)
+
     assert restates?(world.previous, signal) == want["restates_previous"],
            "#{where} restates_previous"
 
@@ -216,6 +234,45 @@ defmodule Sentinel.Probe.SDK.ConformanceSequenceCompletenessTest do
 
   # The signal, re-encoded with the previous signal's report nanoseconds, is
   # byte-identical to the previous signal's encoding.
+  # What the span path does: note_attempt first (C1), then allocate.
+  defp hook_entry(world) do
+    with :ok <- Sequence.note_attempt(world.sequence), do: Sequence.allocate(world.sequence)
+  end
+
+  # The four epoch-chain fields (wire spec section 1). A key the vector omits is
+  # not asserted; a null value asserts the field is absent from the wire.
+  defp assert_chain(decoded, want, where) do
+    checks = [
+      {"attempted", decoded.attempted},
+      {"predecessor_epoch", decoded.predecessor_epoch},
+      {"sealed_at_ns", decoded.sealed_at && Int128.to_int(decoded.sealed_at.nanoseconds)}
+    ]
+
+    # superseded: false means absent (or false) on the wire.
+    if Map.has_key?(want, "superseded"),
+      do: assert(decoded.superseded == true == (want["superseded"] == true), "#{where} superseded")
+
+    for {key, actual} <- checks, Map.has_key?(want, key) do
+      case want[key] do
+        nil -> assert actual == nil, "#{where} #{key} absent"
+        true -> assert actual == true, "#{where} #{key}"
+        text -> assert actual == uint(text), "#{where} #{key}"
+      end
+    end
+
+    if decoded.sealed_at do
+      assert decoded.sealed_at.clock_domain_id == "unix", "#{where} sealed_at clock domain"
+
+      assert Int128.to_int(decoded.sealed_at.nanoseconds) <=
+               Int128.to_int(decoded.producer_reported_at.nanoseconds),
+             "#{where} sealed_at is not after the row's report"
+    end
+
+    if decoded.attempted do
+      assert decoded.attempted >= decoded.last_emitted, "#{where} attempted >= last_emitted"
+    end
+  end
+
   defp restates?(nil, _signal), do: false
 
   defp restates?(previous, signal) do

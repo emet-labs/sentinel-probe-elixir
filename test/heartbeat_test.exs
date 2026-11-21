@@ -107,6 +107,136 @@ defmodule Sentinel.Probe.SDK.HeartbeatTest do
     assert Int128.to_int(signal.activity_since.nanoseconds) == 10
   end
 
+  defp nanos_of(time), do: Int128.to_int(time.nanoseconds)
+
+  defp hook_entry_then_export(sequence, exported \\ true) do
+    :ok = Sequence.note_attempt(sequence)
+    {:ok, slot} = Sequence.allocate(sequence)
+    if exported, do: :ok = Sequence.mark_exported(sequence, slot)
+  end
+
+  defp decode(signal), do: signal |> Protobuf.encode() |> ProducerCompletenessSignal.decode()
+
+  test "a legacy declaration sends none of the four epoch chain fields" do
+    signal =
+      Heartbeat.build_signal(%{
+        sequence_epoch: 7,
+        last_emitted: 3,
+        complete_through: 1,
+        acknowledged_filter_epoch: 0,
+        activity: :active,
+        reported_at_ns: 20,
+        activity_since_ns: 10
+      })
+
+    decoded = decode(signal)
+    assert decoded.attempted == nil
+    assert decoded.predecessor_epoch == nil
+    assert decoded.sealed_at == nil
+    assert decoded.superseded == nil
+  end
+
+  test "a fresh epoch row carries attempted and no predecessor, sealed_at or superseded",
+       context do
+    heartbeat = start_heartbeat(context, send: recording())
+    hook_entry_then_export(context.sequence, false)
+    Heartbeat.report(heartbeat)
+    assert_received {:sent, signal}
+    decoded = decode(signal)
+    assert decoded.attempted == 1
+    assert decoded.predecessor_epoch == nil
+    assert decoded.sealed_at == nil
+    assert decoded.superseded == nil
+  end
+
+  test "a lost attempt shows attempted above last emitted on the wire", context do
+    heartbeat = start_heartbeat(context, send: recording())
+    hook_entry_then_export(context.sequence)
+    :ok = Sequence.note_attempt(context.sequence)
+    Heartbeat.report(heartbeat)
+    assert_received {:sent, signal}
+    decoded = decode(signal)
+    assert decoded.last_emitted == 1
+    assert decoded.attempted == 2
+  end
+
+  test "allocate close allocate rolls with the predecessor and re-sends the unaccepted sealed epoch superseded",
+       context do
+    test = self()
+    {:ok, refuse} = Agent.start_link(fn -> true end)
+
+    send_fun = fn signal ->
+      send(test, {:sent, signal})
+      if Agent.get(refuse, & &1), do: {:error, :refused}, else: :ok
+    end
+
+    heartbeat = start_heartbeat(context, send: send_fun)
+    first = Sequence.epoch(context.sequence)
+    hook_entry_then_export(context.sequence)
+    :atomics.put(context.clock, 1, @start_ns + 1_000_000)
+    Heartbeat.report(heartbeat)
+    assert_received {:sent, sealed_row}
+    sealed = decode(sealed_row)
+    assert sealed.sealed_at != nil
+    sealed_at = nanos_of(sealed.sealed_at)
+    assert nanos_of(sealed.producer_reported_at) == sealed_at
+
+    Agent.update(refuse, fn _ -> false end)
+    :atomics.put(context.clock, 1, @start_ns + 6_000_000)
+    hook_entry_then_export(context.sequence, false)
+    Heartbeat.report(heartbeat)
+    assert_received {:sent, resend_row}
+    assert_received {:sent, current_row}
+    resend = decode(resend_row)
+    current = decode(current_row)
+
+    assert resend.sequence_epoch == first
+    assert resend.superseded == true
+    assert nanos_of(resend.sealed_at) == sealed_at
+    assert resend.attempted == sealed.attempted
+    assert resend.last_emitted == sealed.last_emitted
+    assert nanos_of(resend.producer_reported_at) >= sealed_at
+    assert resend.predecessor_epoch == nil
+    assert current.predecessor_epoch == first
+    assert current.superseded == nil
+    assert current.sealed_at == nil
+    assert current.attempted == 1
+  end
+
+  test "sealed_at is constant across idle re-declarations and not after any later report",
+       context do
+    heartbeat = start_heartbeat(context, send: recording())
+    hook_entry_then_export(context.sequence)
+    Heartbeat.report(heartbeat)
+    assert_received {:sent, first}
+    sealed_at = nanos_of(decode(first).sealed_at)
+
+    for step <- 1..3 do
+      :atomics.put(context.clock, 1, @start_ns + step * 1_000_000_000)
+      Heartbeat.report(heartbeat)
+      assert_received {:sent, signal}
+      decoded = decode(signal)
+      assert nanos_of(decoded.sealed_at) == sealed_at
+      assert sealed_at <= nanos_of(decoded.producer_reported_at)
+    end
+  end
+
+  test "a row is never reported before the instant its epoch was sealed even on another clock",
+       context do
+    ahead = :atomics.new(1, signed: true)
+    :atomics.put(ahead, 1, @start_ns + 10_000_000_000)
+    {:ok, sequence} = Sequence.start_link(now: fn -> :atomics.get(ahead, 1) end)
+    hook_entry_then_export(sequence)
+
+    heartbeat =
+      start_heartbeat(Map.put(context, :sequence, sequence), send: recording())
+
+    Heartbeat.report(heartbeat)
+    assert_received {:sent, signal}
+    decoded = decode(signal)
+    assert nanos_of(decoded.sealed_at) <= nanos_of(decoded.producer_reported_at)
+  end
+
   test "a send that is refused is reported and is not accepted", context do
     heartbeat = start_heartbeat(context, send: fn _ -> {:error, {:http_status, 409, ""}} end)
     assert [%{accepted: false}] = Heartbeat.report(heartbeat)

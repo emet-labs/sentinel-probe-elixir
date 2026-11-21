@@ -30,11 +30,29 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
   slot that is in flight, failed or filtered, so missing evidence is never
   declared complete.
 
-  A declared close (`complete_through == last_emitted`, returned by
+  A declared close (`complete_through == last_emitted` and, since the C2 amendment of
+  2026-11-15, `attempted == last_emitted`; returned by
   `declare/1`) seals the epoch: Sentinel refuses any later slot in it. The next
-  allocation therefore opens a new epoch, `max(epoch + 1, clock ms)`. The roll
-  is lazy, at allocation and never at the heartbeat, so a quiet source keeps its
-  epoch.
+  hook entry therefore opens a new epoch, `max(epoch + 1, clock ms)`. The roll
+  is lazy, at `note_attempt/1` or `allocate/1` and never at the heartbeat, so a
+  quiet source keeps its epoch.
+
+  ## Epoch chain (ADR-0024 amendment, `formal/wire-spec.md` section 5)
+
+    * C1: `note_attempt/1` is the first call on every hook entry. It rolls a
+      sealed epoch exactly as `allocate/1` would, then counts the attempt, so a
+      hook entry that fails before `allocate/1` is still visible as
+      `attempted > last_emitted`. `allocate/1` never counts.
+    * C2: the first declaration with `complete_through == last_emitted` records
+      `sealed_at` (Unix nanoseconds, producer clock) inside the same GenServer
+      transition, and nothing moves it afterwards.
+    * C3: a roll sets the new epoch's `predecessor_epoch` and keeps the closing
+      declaration for re-send; the re-send is never edited.
+    * C4: `attempted` is not persisted. The host-persisted `:previous_epoch`,
+      when given, is the first epoch's `predecessor_epoch`; without it the
+      field is `nil` (unknown, not "first").
+    * C6: one allocator per source identity at a time; the deployment must
+      prevent two.
 
   ## A GenServer, not `:atomics`
 
@@ -70,15 +88,23 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
           last: non_neg_integer(),
           filter_epoch: non_neg_integer()
         }
+  # `attempted` is `nil` only for a legacy declaration, which the heartbeat sends
+  # with none of the four epoch-chain fields (absence is unknown, never zero).
   @type epoch_declaration :: %{
           epoch: non_neg_integer(),
           last_emitted: non_neg_integer(),
-          complete_through: non_neg_integer()
+          complete_through: non_neg_integer(),
+          attempted: non_neg_integer() | nil,
+          sealed_at: integer() | nil,
+          predecessor_epoch: non_neg_integer() | nil
         }
   @type declaration :: %{
           epoch: non_neg_integer(),
           last_emitted: non_neg_integer(),
           complete_through: non_neg_integer(),
+          attempted: non_neg_integer() | nil,
+          sealed_at: integer() | nil,
+          predecessor_epoch: non_neg_integer() | nil,
           filtered: [filtered_range()],
           previous: epoch_declaration() | nil
         }
@@ -95,11 +121,23 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
     previous = opts |> Keyword.get(:previous_epoch) |> checked(:previous_epoch)
 
     with {:ok, first} <- first_epoch(epoch, previous, now) do
-      GenServer.start_link(__MODULE__, {first, now}, Keyword.take(opts, [:name]))
+      GenServer.start_link(__MODULE__, {first, now, previous}, Keyword.take(opts, [:name]))
     end
   end
 
-  @doc "Allocates the next slot. After a declared close it first opens a new epoch."
+  @doc """
+  Counts one hook entry (C1). Call it first on every hook entry, before any
+  filtering, serialization or `allocate/1`. After a declared close it opens the
+  next epoch, exactly as `allocate/1` would. Returns a `sequence-overflow` error
+  only when that roll has no successor, like `allocate/1`.
+  """
+  @spec note_attempt(GenServer.server()) :: :ok | {:error, SequenceError.t()}
+  def note_attempt(server), do: GenServer.call(server, :note_attempt)
+
+  @doc """
+  Allocates the next slot. After a declared close it first opens a new epoch. It
+  never counts an attempt.
+  """
   @spec allocate(GenServer.server()) :: {:ok, slot()} | {:error, SequenceError.t()}
   def allocate(server), do: GenServer.call(server, :allocate)
 
@@ -148,13 +186,17 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
   def declare(server), do: GenServer.call(server, :declare)
 
   @impl true
-  def init({epoch, now}) do
+  def init({epoch, now, previous_epoch}) do
     {:ok,
      %{
        now: now,
        epoch: epoch,
        last: 0,
        complete_through: 0,
+       attempted: 0,
+       sealed_at: nil,
+       predecessor: previous_epoch,
+       last_clock: nil,
        sealed: false,
        states: %{},
        filtered: [],
@@ -163,10 +205,26 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
   end
 
   @impl true
+  def handle_call(:note_attempt, _from, state) do
+    with {:ok, state} <- roll(state),
+         {:ok, attempted} <- successor(state.attempted) do
+      {:reply, :ok, %{state | attempted: attempted}}
+    else
+      {:error, error} -> {:reply, {:error, error}, state}
+    end
+  end
+
   def handle_call(:allocate, _from, state) do
     with {:ok, state} <- roll(state),
          {:ok, number} <- successor(state.last) do
-      state = %{state | last: number, states: Map.put(state.states, number, :in_flight)}
+      # A host that skipped note_attempt/1 still cannot declare attempted < last_emitted.
+      state = %{
+        state
+        | last: number,
+          attempted: max(state.attempted, number),
+          states: Map.put(state.states, number, :in_flight)
+      }
+
       {:reply, {:ok, %{epoch: state.epoch, number: number}}, state}
     else
       {:error, error} -> {:reply, {:error, error}, state}
@@ -214,8 +272,15 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
   def handle_call(:declaration, _from, state), do: {:reply, snapshot(state), state}
 
   def handle_call(:declare, _from, state) do
-    sealed = state.sealed or state.complete_through == state.last
-    {:reply, snapshot(state), %{state | sealed: sealed}}
+    # C2 (amended): seal only when attempted == last_emitted (no hook entry sits
+    # between note_attempt/1 and allocate/1).
+    state =
+      if state.sealed or state.complete_through != state.last or
+           max(state.attempted, state.last) != state.last,
+         do: state,
+         else: seal(state)
+
+    {:reply, snapshot(state), state}
   end
 
   defp roll(%{sealed: false} = state), do: {:ok, state}
@@ -229,8 +294,14 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
            previous: %{
              epoch: state.epoch,
              last_emitted: state.last,
-             complete_through: state.complete_through
+             complete_through: state.complete_through,
+             attempted: state.attempted,
+             sealed_at: state.sealed_at,
+             predecessor_epoch: state.predecessor
            },
+           predecessor: state.epoch,
+           attempted: 0,
+           sealed_at: nil,
            last: 0,
            complete_through: 0,
            states: %{},
@@ -238,6 +309,13 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
            sealed: false
        }}
     end
+  end
+
+  # Seals the epoch and records sealed_at from the producer clock (C2, C7). The
+  # clock never steps backwards within this allocator.
+  defp seal(state) do
+    now = max(state.now.(), state.last_clock || state.now.())
+    %{state | sealed: true, sealed_at: now, last_clock: now}
   end
 
   # Advances complete_through over EXPORTED slots and discards them.
@@ -266,6 +344,9 @@ defmodule Sentinel.Probe.SDK.Emission.Sequence do
       epoch: state.epoch,
       last_emitted: state.last,
       complete_through: state.complete_through,
+      attempted: state.attempted,
+      sealed_at: state.sealed_at,
+      predecessor_epoch: state.predecessor,
       filtered: state.filtered,
       previous: state.previous
     }

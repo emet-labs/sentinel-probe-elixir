@@ -11,6 +11,12 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
   nanoseconds is identical, so Sentinel sees a restatement and writes no Verdict
   revision.
 
+  The four epoch-chain fields of the ADR-0024 amendment ride on every row of a
+  declaration that has `attempted`: `attempted`, `predecessor_epoch` (when
+  known), `sealed_at` (once the epoch was sealed) and, on the re-send of an
+  epoch the allocator has rolled past, `superseded: true`. A declaration with
+  `attempted: nil` is legacy and is sent with none of them.
+
   Guarantees, in order of importance:
 
     * `complete_through` comes from the allocator, so it never runs ahead of a
@@ -158,11 +164,14 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
   @doc """
   Builds the wire signal from `:sequence_epoch`, `:last_emitted`,
   `:complete_through`, `:acknowledged_filter_epoch`, `:activity` (`:active` or
-  `:idle`), `:reported_at_ns` and `:activity_since_ns`.
+  `:idle`), `:reported_at_ns` and `:activity_since_ns`, plus the optional
+  epoch-chain keys `:attempted`, `:predecessor_epoch`, `:sealed_at_ns` and
+  `:superseded`. Without `:attempted` the signal is legacy and carries none of
+  the four chain fields.
   """
   @spec build_signal(map()) :: ProducerCompletenessSignal.t()
   def build_signal(%{} = fields) do
-    %ProducerCompletenessSignal{
+    signal = %ProducerCompletenessSignal{
       sequence_epoch: fields.sequence_epoch,
       last_emitted: fields.last_emitted,
       complete_through: fields.complete_through,
@@ -171,6 +180,26 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
       activity: activity_state(fields.activity),
       activity_since: unix_time(fields.activity_since_ns)
     }
+
+    case Map.get(fields, :attempted) do
+      nil ->
+        signal
+
+      attempted ->
+        sealed_at =
+          case Map.get(fields, :sealed_at_ns) do
+            nil -> nil
+            nanos -> unix_time(nanos)
+          end
+
+        %{
+          signal
+          | attempted: attempted,
+            predecessor_epoch: Map.get(fields, :predecessor_epoch),
+            sealed_at: sealed_at,
+            superseded: if(Map.get(fields, :superseded) == true, do: true, else: nil)
+        }
+    end
   end
 
   @impl true
@@ -285,7 +314,12 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
   # The report instant never goes before an earlier report or the activity
   # change; an allocation since an idle declaration ends it.
   defp advance_clock(state, declaration) do
-    now = Enum.max([state.now.(), state.last_reported_at, state.activity_since])
+    # C7: no row is reported before an epoch it declares was sealed, even if the
+    # allocator's clock and the heartbeat's differ.
+    sealed_floor =
+      Enum.max([0, declaration[:sealed_at] || 0, (declaration.previous || %{})[:sealed_at] || 0])
+
+    now = Enum.max([state.now.(), state.last_reported_at, state.activity_since, sealed_floor])
     state = %{state | last_reported_at: now}
 
     if state.activity == :idle and state.idle_mark != {declaration.epoch, declaration.last_emitted},
@@ -295,12 +329,21 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
 
   defp plan(state, declaration, ack) do
     previous = declaration.previous
-    current = Map.take(declaration, [:epoch, :last_emitted, :complete_through])
+
+    current =
+      Map.take(declaration, [
+        :epoch,
+        :last_emitted,
+        :complete_through,
+        :attempted,
+        :sealed_at,
+        :predecessor_epoch
+      ])
 
     final =
       if previous != nil and accepted_epoch(state.last_accepted) != declaration.epoch and
            state.last_accepted != {previous, ack} and ack >= floor_of(state, previous.epoch),
-         do: [previous],
+         do: [{previous, true}],
          else: []
 
     floor = floor_of(state, declaration.epoch)
@@ -317,15 +360,15 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
 
         final
       else
-        final ++ [current]
+        final ++ [{current, false}]
       end
 
-    sends = Enum.map(targets, &{&1, ack, signal(state, &1, ack)})
+    sends = Enum.map(targets, fn {d, superseded} -> {d, ack, signal(state, d, ack, superseded)} end)
     oldest = if previous, do: previous.epoch, else: declaration.epoch
 
     ack_floor =
       targets
-      |> Enum.reduce(state.ack_floor, fn d, floors ->
+      |> Enum.reduce(state.ack_floor, fn {d, _superseded}, floors ->
         Map.update(floors, d.epoch, ack, &max(&1, ack))
       end)
       |> Map.reject(fn {epoch, _} -> epoch < oldest end)
@@ -333,8 +376,12 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
     {sends, %{state | ack_floor: ack_floor}}
   end
 
-  defp signal(state, declaration, ack) do
+  defp signal(state, declaration, ack, superseded) do
     build_signal(%{
+      attempted: declaration[:attempted],
+      predecessor_epoch: declaration[:predecessor_epoch],
+      sealed_at_ns: declaration[:sealed_at],
+      superseded: superseded,
       sequence_epoch: declaration.epoch,
       last_emitted: declaration.last_emitted,
       complete_through: declaration.complete_through,

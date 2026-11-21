@@ -186,18 +186,22 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
 
   # An allocation that fails (sequence-overflow) leaves the span unstamped, so
   # on_end refuses it as missing a sequence instead of crashing the host.
+  #
+  # C1: the hook entry is counted first (before the allocation), so an entry that
+  # fails before allocating is still visible as attempted > last_emitted. Limit: a
+  # span the host's sampler drops never reaches this hook, so it is invisible to
+  # attempted.
   defp stamp(span_record, allocator) do
-    case Sequence.allocate(allocator) do
-      {:ok, %{epoch: epoch, number: number}} ->
-        attributes =
-          span(span_record, :attributes)
-          |> then(&:otel_attributes.set(Span.attribute_sequence_epoch(), epoch, &1))
-          |> then(&:otel_attributes.set(Span.attribute_sequence_number(), number, &1))
+    with :ok <- Sequence.note_attempt(allocator),
+         {:ok, %{epoch: epoch, number: number}} <- Sequence.allocate(allocator) do
+      attributes =
+        span(span_record, :attributes)
+        |> then(&:otel_attributes.set(Span.attribute_sequence_epoch(), epoch, &1))
+        |> then(&:otel_attributes.set(Span.attribute_sequence_number(), number, &1))
 
-        span(span_record, attributes: attributes)
-
-      {:error, _} ->
-        span_record
+      span(span_record, attributes: attributes)
+    else
+      {:error, _} -> span_record
     end
   end
 

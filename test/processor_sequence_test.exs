@@ -86,6 +86,8 @@ defmodule Sentinel.Probe.SDK.ProcessorSequenceTest do
     started = Processor.on_start(:otel_ctx.new(), charge(), config)
     assert stamped(started) == {@start_ms, 1}
     assert Sequence.declaration(sequence).complete_through == 0
+    # C1: the hook entry was counted before the allocation.
+    assert Sequence.declaration(sequence).attempted == 1
     assert Processor.on_end(started, config) == true
     assert Sequence.declaration(sequence).complete_through == 1
     assert_received {:request, request}

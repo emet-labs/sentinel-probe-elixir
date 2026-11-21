@@ -74,6 +74,9 @@ defmodule Sentinel.Probe.SDK.SequenceTest do
              epoch: @start_ms,
              last_emitted: 0,
              complete_through: 0,
+             attempted: 0,
+             sealed_at: nil,
+             predecessor_epoch: nil,
              filtered: [],
              previous: nil
            }
@@ -198,7 +201,7 @@ defmodule Sentinel.Probe.SDK.SequenceTest do
 
     assert allocate!(sequence) == %{epoch: @start_ms + 1, number: 1}
     rolled = Sequence.declaration(sequence)
-    assert rolled.previous == %{epoch: @start_ms, last_emitted: 1, complete_through: 1}
+    assert counters(rolled.previous) == %{epoch: @start_ms, last_emitted: 1, complete_through: 1}
     assert counters(rolled) == %{epoch: @start_ms + 1, last_emitted: 1, complete_through: 0}
   end
 
@@ -221,7 +224,7 @@ defmodule Sentinel.Probe.SDK.SequenceTest do
 
     assert allocate!(sequence) == %{epoch: @start_ms + 1, number: 1}
 
-    assert Sequence.declaration(sequence).previous == %{
+    assert counters(Sequence.declaration(sequence).previous) == %{
              epoch: @start_ms,
              last_emitted: 0,
              complete_through: 0
@@ -292,5 +295,191 @@ defmodule Sentinel.Probe.SDK.SequenceTest do
       close = Map.fetch!(closed, slot.epoch)
       assert slot.number <= close, "#{inspect(slot)} allocated after its epoch closed at #{close}"
     end
+  end
+
+  # --- Epoch chain (ADR-0024 amendment, formal/wire-spec.md section 5) ---
+
+  defp sealed_epoch!(sequence) do
+    :ok = Sequence.note_attempt(sequence)
+    slot = allocate!(sequence)
+    :ok = Sequence.mark_exported(sequence, slot)
+    Sequence.declare(sequence)
+  end
+
+  test "C1 a hook entry counts before allocation and allocate never counts again", %{clock: clock} do
+    sequence = start!(clock)
+    :ok = Sequence.note_attempt(sequence)
+    allocate!(sequence)
+    assert Sequence.declaration(sequence).attempted == 1
+    :ok = Sequence.note_attempt(sequence)
+    :ok = Sequence.note_attempt(sequence)
+    allocate!(sequence)
+    declaration = Sequence.declaration(sequence)
+    assert declaration.attempted == 3
+    assert declaration.last_emitted == 2
+  end
+
+  test "C1 a lost attempt shows attempted above last emitted", %{clock: clock} do
+    sequence = start!(clock)
+    :ok = Sequence.note_attempt(sequence)
+    :ok = Sequence.mark_exported(sequence, allocate!(sequence))
+    # the hook entry fails before allocate
+    :ok = Sequence.note_attempt(sequence)
+    declaration = Sequence.declaration(sequence)
+    assert declaration.attempted == 2
+    assert declaration.last_emitted == 1
+  end
+
+  test "C1 a lost attempt across a seal rolls, counts in the next epoch and leaves the sealed one exact",
+       %{clock: clock} do
+    sequence = start!(clock)
+    sealed_epoch!(sequence)
+    # sealed: rolls exactly as allocate would
+    :ok = Sequence.note_attempt(sequence)
+    rolled = Sequence.declaration(sequence)
+    assert rolled.epoch == @start_ms + 1
+    assert rolled.attempted == 1
+    assert rolled.last_emitted == 0
+    assert rolled.predecessor_epoch == @start_ms
+    assert rolled.previous.attempted == 1
+    assert rolled.previous.attempted == rolled.previous.last_emitted
+  end
+
+  test "an allocation without note_attempt never declares attempted below last emitted",
+       %{clock: clock} do
+    sequence = start!(clock)
+    allocate!(sequence)
+    allocate!(sequence)
+    assert Sequence.declaration(sequence).attempted == 2
+  end
+
+  test "C2 sealed_at is the producer clock at the first closing declaration and never moves",
+       %{clock: clock} do
+    sequence = start!(clock)
+    :ok = Sequence.note_attempt(sequence)
+    slot = allocate!(sequence)
+    assert Sequence.declare(sequence).sealed_at == nil
+    :ok = Sequence.mark_exported(sequence, slot)
+    set_ms(clock, @start_ms + 5)
+    sealed_at = Sequence.declare(sequence).sealed_at
+    assert sealed_at == (@start_ms + 5) * 1_000_000
+    set_ms(clock, @start_ms + 900)
+    assert Sequence.declare(sequence).sealed_at == sealed_at
+    assert Sequence.declaration(sequence).sealed_at == sealed_at
+  end
+
+  # C2 amended 2026-11-15: an epoch seals only when attempted == last_emitted.
+
+  test "C2 a heartbeat between note_attempt and allocate does not seal", %{clock: clock} do
+    sequence = start!(clock)
+    :ok = Sequence.note_attempt(sequence)
+    during = Sequence.declare(sequence)
+    assert during.sealed_at == nil
+    assert {during.last_emitted, during.complete_through, during.attempted} == {0, 0, 1}
+    assert allocate!(sequence) == %{epoch: @start_ms, number: 1}
+    assert Sequence.declare(sequence).sealed_at == nil
+  end
+
+  test "C2 the epoch stays open with complete_through == last_emitted while attempted > last",
+       %{clock: clock} do
+    sequence = start!(clock)
+    :ok = Sequence.note_attempt(sequence)
+    first = allocate!(sequence)
+    :ok = Sequence.note_attempt(sequence)
+    :ok = Sequence.mark_exported(sequence, first)
+    open = Sequence.declare(sequence)
+    assert {open.last_emitted, open.complete_through, open.attempted} == {1, 1, 2}
+    assert open.sealed_at == nil
+    second = allocate!(sequence)
+    assert second == %{epoch: @start_ms, number: 2}
+    :ok = Sequence.mark_exported(sequence, second)
+    closed = Sequence.declare(sequence)
+    assert closed.sealed_at != nil
+    assert closed.attempted == closed.last_emitted
+  end
+
+  test "C2 a lost attempt keeps the epoch open, so a sealed epoch never has attempted > last",
+       %{clock: clock} do
+    sequence = start!(clock)
+    :ok = Sequence.note_attempt(sequence)
+    slot = allocate!(sequence)
+    :ok = Sequence.note_attempt(sequence)
+    :ok = Sequence.mark_exported(sequence, slot)
+
+    for _ <- 1..3 do
+      d = Sequence.declare(sequence)
+      assert d.sealed_at == nil
+      assert d.attempted > d.last_emitted
+    end
+  end
+
+  test "C2 an idle epoch with no attempts still seals", %{clock: clock} do
+    sequence = start!(clock)
+    assert Sequence.declare(sequence).sealed_at == @start_ms * 1_000_000
+  end
+
+  test "C2 and C7 sealed_at never steps backwards when the clock does", %{clock: clock} do
+    sequence = start!(clock)
+    sealed_at = sealed_epoch!(sequence).sealed_at
+    :ok = Sequence.note_attempt(sequence)
+    slot = allocate!(sequence)
+    set_ms(clock, @start_ms - 10_000)
+    :ok = Sequence.mark_exported(sequence, slot)
+    assert Sequence.declare(sequence).sealed_at >= sealed_at
+  end
+
+  test "C3 a roll sets the predecessor and keeps the closing declaration unchanged",
+       %{clock: clock} do
+    sequence = start!(clock)
+    closing = sealed_epoch!(sequence)
+    :ok = Sequence.note_attempt(sequence)
+    slot = allocate!(sequence)
+    set_ms(clock, @start_ms + 77)
+    rolled = Sequence.declare(sequence)
+    assert rolled.predecessor_epoch == @start_ms
+    assert rolled.sealed_at == nil
+
+    assert rolled.previous ==
+             Map.take(closing, [
+               :epoch,
+               :last_emitted,
+               :complete_through,
+               :attempted,
+               :sealed_at,
+               :predecessor_epoch
+             ])
+
+    assert closing.predecessor_epoch == nil
+    :ok = Sequence.mark_exported(sequence, slot)
+    Sequence.declare(sequence)
+    :ok = Sequence.note_attempt(sequence)
+    third = Sequence.declaration(sequence)
+    assert third.predecessor_epoch == @start_ms + 1
+    assert third.previous.epoch == @start_ms + 1
+    assert third.previous.predecessor_epoch == @start_ms
+    assert third.previous.sealed_at != nil
+  end
+
+  test "C4 restart sets the predecessor only when a previous epoch was persisted",
+       %{clock: clock} do
+    assert Sequence.declaration(start!(clock, previous_epoch: 100)).predecessor_epoch == 100
+    assert Sequence.declaration(start!(clock)).predecessor_epoch == nil
+
+    assert Sequence.declaration(start!(clock, epoch: 200, previous_epoch: 100)).predecessor_epoch ==
+             100
+
+    assert Sequence.declaration(start!(clock, epoch: 200)).predecessor_epoch == nil
+    # attempted is not persisted: a restarted allocator starts at zero.
+    assert Sequence.declaration(start!(clock, previous_epoch: 100)).attempted == 0
+  end
+
+  test "C1 an attempt on an overflowing roll is a sequence-overflow error", %{clock: clock} do
+    sequence = start!(clock, epoch: @int64_max)
+    Sequence.declare(sequence)
+
+    assert {:error, %SequenceError{code: "sequence-overflow"}} =
+             Sequence.note_attempt(sequence)
+
+    assert Sequence.declaration(sequence).attempted == 0
   end
 end

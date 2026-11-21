@@ -286,6 +286,17 @@ defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
              String.to_integer(want["uncertainty_nanoseconds"])
 
     assert signal.activity == activity_atom(want["activity"])
+
+    # A key the case omits must be absent from the wire (the legacy encoding).
+    for {key, field} <- [{"predecessor_epoch", :predecessor_epoch}, {"attempted", :attempted}] do
+      expected = if is_binary(want[key]), do: String.to_integer(want[key])
+      assert Map.fetch!(signal, field) == expected
+    end
+
+    assert signal.superseded == want["superseded"]
+
+    assert (signal.sealed_at && Int128Codec.to_int(signal.sealed_at.nanoseconds)) ==
+             (want["sealed_at_ns"] && String.to_integer(want["sealed_at_ns"]))
   end
 
   defp assert_otlp(%{"signal" => "verdict", "path" => path, "verdict" => want}) do
