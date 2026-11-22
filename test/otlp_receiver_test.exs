@@ -232,14 +232,24 @@ defmodule Sentinel.Probe.SDK.OtlpReceiverTest do
     writer = FilterStore.writer(client.store)
     :ok = :sys.suspend(writer)
     assert {:ok, _} = post(receiver, filter_log(4))
-    ref = Process.monitor(writer)
-    Process.exit(writer, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^writer, :killed}
-    assert Client.acknowledged_epoch(client) == nil
 
-    # The receiver handles its own :DOWN in mailbox order; a call issued now is
-    # answered only after any :DOWN already delivered to it. Spin, with no
-    # clock, until the replay has reached the restarted writer.
+    # Hold the receiver across the kill. Otherwise it handles its own :DOWN and
+    # replays as soon as it is scheduled, and the lost-message state below is
+    # only sometimes observable.
+    :ok = :sys.suspend(receiver)
+
+    try do
+      ref = Process.monitor(writer)
+      Process.exit(writer, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^writer, :killed}
+      assert Client.acknowledged_epoch(client) == nil
+    after
+      :ok = :sys.resume(receiver)
+    end
+
+    # The resumed receiver handles its :DOWN in mailbox order; a call issued now
+    # is answered only after it. Spin, with no clock, until the replay has
+    # reached the restarted writer.
     assert await_epoch(receiver, client, 4, 10_000)
     refute FilterStore.writer(client.store) == writer
     FilterStore.delete(client.store)
