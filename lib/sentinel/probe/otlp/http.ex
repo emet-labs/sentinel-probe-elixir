@@ -3,7 +3,7 @@ defmodule Sentinel.Probe.SDK.Otlp.Http do
   Loopback HTTP/1.1 for OTLP/HTTP protobuf.
 
   The Probe posts identity protobuf and accepts identity or gzip on the log
-  receiver. This is not the Connect client.
+  receiver.
   """
 
   @protobuf "application/x-protobuf"

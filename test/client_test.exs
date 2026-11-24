@@ -3,6 +3,7 @@ defmodule Sentinel.Probe.SDK.ClientTest do
 
   alias Sentinel.Model.V1.{EventFilter, ProducerEvent}
   alias Sentinel.Probe.SDK.Client.Client
+  alias Sentinel.Probe.SDK.Enforcement.DecideError
   alias Sentinel.Probe.V1.{DecideResponse, SpecificationDecision}
 
   defp key(n), do: {:sentinel_test_client, n, self()}
@@ -81,8 +82,14 @@ defmodule Sentinel.Probe.SDK.ClientTest do
     assert Client.decide_func(c) == decider
   end
 
-  test "transport_decider builds a decider function" do
-    f = Client.transport_decider("http://localhost:7070", :unused_finch)
-    assert is_function(f, 1)
+  test "new/1 is detect-only: it holds Filters and decide_func returns an error" do
+    c = Client.new(%Client.Config{source_handle: "test.detect-only.#{inspect(self())}"})
+    assert Client.set_filter(c, %EventFilter{epoch: 3})
+    assert Client.acknowledged_epoch(c) == 3
+
+    assert {:error, %DecideError{kind: :transport, message: message}} =
+             Client.decide_func(c).(%Sentinel.Probe.V1.DecideRequest{request_id: "r"})
+
+    assert message == "DecideResponse receiver is not configured"
   end
 end

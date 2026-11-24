@@ -12,7 +12,7 @@ The SDK gives a BEAM Probe four things:
    (ADR-0023 gate 2): per-spec fail mode, fail-closed-wins, monotonic budget.
 3. **OTLP log receiver** (`Sentinel.Probe.SDK.Otlp.Receiver`) — `POST /v1/logs` on
    `127.0.0.1` decodes Verdict, Event Filter, and DecideResponse. The enforcement
-   gate reads DecideResponse from that log and does not call Connect.
+   gate reads DecideResponse from that log and does not call the Decide RPC.
 4. **Emission** (`Sentinel.Probe.SDK.Emission`) — ended spans export as OTLP/HTTP
    protobuf to `/v1/traces` with `x-sentinel-source-handle`. Completeness is an
    OTLP log typed `sentinel.model.v1.ProducerCompletenessSignal`. A missing
@@ -27,7 +27,6 @@ The SDK gives a BEAM Probe four things:
 | `enforcement/budget.go`         | `Sentinel.Probe.SDK.Enforcement.Budget`       |
 | `client/client.go`               | `Sentinel.Probe.SDK.Client.Client`            |
 | `client/filterstore.go`          | `Sentinel.Probe.SDK.Client.FilterStore`        |
-| `client/transport.go`            | `Sentinel.Probe.SDK.Client.Transport`         |
 | `emission/spantoevent.go`        | `Sentinel.Probe.SDK.Emission.SpanToEvent`      |
 | —                                | `Sentinel.Probe.SDK.Otlp.Exporter`             |
 | —                                | `Sentinel.Probe.SDK.Otlp.Receiver`             |

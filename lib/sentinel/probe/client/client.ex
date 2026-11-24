@@ -11,7 +11,7 @@ defmodule Sentinel.Probe.SDK.Client.Client do
   alias Sentinel.Model.V1.{EventFilter, ProducerEvent}
   alias Sentinel.Probe.V1.DecideRequest
   alias Sentinel.Probe.SDK.Client.FilterStore
-  alias Sentinel.Probe.SDK.Enforcement.Gate
+  alias Sentinel.Probe.SDK.Enforcement.{DecideError, Gate}
   alias Sentinel.Probe.SDK.Otlp.Receiver
 
   defstruct [:config, :store, :decider]
@@ -36,11 +36,21 @@ defmodule Sentinel.Probe.SDK.Client.Client do
         }
 
   @doc """
-  Builds a `ProbeClient`.
+  Builds a detect-only `ProbeClient`: it holds Filters, and `decide_func/1`
+  returns a decider that answers every request with
+  `{:error, %DecideError{kind: :transport}}`, so the gate applies its fail mode
+  and never permits.
+  """
+  @spec new(config()) :: t()
+  def new(%Config{} = config), do: new(config, &not_configured/1)
 
-  `decider` is REQUIRED with no default. In production pass the log receiver
-  pid: the gate reads `DecideResponse` logs and does not call Connect. Tests
-  may pass a stub `fn _req -> {:ok, resp} end`.
+  @doc """
+  Builds a `ProbeClient` with a decision source.
+
+  In production pass the log receiver pid: the gate reads `DecideResponse` logs
+  and does not call the Decide RPC, and each `EventFilter` log the receiver
+  accepts is installed in this client's store. Tests may pass a stub
+  `fn _req -> {:ok, resp} end`.
   """
   @spec new(config(), pid() | decide_fn()) :: t()
   def new(%Config{} = config, receiver) when is_pid(receiver) do
@@ -125,10 +135,9 @@ defmodule Sentinel.Probe.SDK.Client.Client do
   dependency expects.
 
   The enforcement package deliberately takes a plain function rather than a
-  transport, so it stays testable without one; this is the adapter between the
-  two. The Go analog wraps a Connect client and unwraps its envelope; on BEAM
-  the decider is already a plain `fn request -> {:ok, resp} | {:error, term}`,
-  so this is a direct accessor.
+  client, so it stays testable without one. On BEAM the decider is already a
+  plain `fn request -> {:ok, resp} | {:error, term}`, so this is a direct
+  accessor. A client built with `new/1` returns the not-configured decider.
   """
   @spec decide_func(t()) :: decide_fn()
   def decide_func(%__MODULE__{decider: decider}), do: decider
@@ -136,20 +145,12 @@ defmodule Sentinel.Probe.SDK.Client.Client do
   @doc """
   Builds the gate's `:decide` dependency from the OTLP log receiver.
 
-  This is the production ask. It does not call Connect.
+  This is the production ask. It does not call the Decide RPC.
   """
   @spec log_decider(pid()) :: decide_fn()
   def log_decider(receiver) when is_pid(receiver), do: Gate.decide_from_logs(receiver)
 
-  @doc """
-  Builds a decider over the Connect client.
-
-  Connect is not the Probe wire. The gate's production dependency is
-  `log_decider/1`. This function remains so the Connect codec can still be
-  exercised; the gate does not call it.
-  """
-  @spec transport_decider(String.t(), atom(), keyword()) :: decide_fn()
-  def transport_decider(base_url, finch, opts \\ []) do
-    fn request -> Sentinel.Probe.SDK.Client.Transport.decide(base_url, request, finch, opts) end
+  defp not_configured(%DecideRequest{}) do
+    {:error, %DecideError{kind: :transport, message: "DecideResponse receiver is not configured"}}
   end
 end

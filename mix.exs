@@ -21,8 +21,7 @@ defmodule Sentinel.Probe.SDK.MixProject do
 
   def application do
     [
-      # Finch needs to be started for the transport, but the SDK itself is
-      # library code; the host starts the OTel exporter (ADR-0002). extra_applications
+      # The SDK is library code; the host starts the OTel exporter (ADR-0002). extra_applications
       # are intentionally minimal. The SDK's own tree only supervises the
       # FilterStore writers (#464).
       mod: {Sentinel.Probe.SDK.Application, []},
@@ -44,9 +43,7 @@ defmodule Sentinel.Probe.SDK.MixProject do
       # Generated proto types. Pinned ~> 0.17.0 to pick up the fix for
       # GHSA-rv48-qqj5-crxg (CVE-2026-54451); see tools/build-protoc-gen-elixir.sh.
       {:protobuf, "~> 0.17.0"},
-      # HTTP client for the Connect application/proto transport.
-      {:finch, "~> 0.19"},
-      # Connect error envelope (always JSON, even over the binary proto transport).
+      # JSON for the source-tier deployment config and the shared test vectors.
       {:jason, "~> 1.4"},
       # OTel Erlang SDK: the Probe's tracer wraps the host TracerProvider and a
       # custom span processor captures ended spans for span_to_event (ADR-0002).

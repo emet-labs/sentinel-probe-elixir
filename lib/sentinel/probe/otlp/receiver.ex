@@ -86,7 +86,7 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
   `timeout_ms` of `0` or less does not wait: a response that is already stored
   is returned, and a missing one is `{:error, :timeout}`. A positive timeout
   waits only until that budget, then times out. The gate uses this instead of
-  Connect.
+  the Decide RPC.
   """
   @spec await_decision(GenServer.server(), String.t(), integer()) ::
           {:ok, struct()} | {:error, :timeout}

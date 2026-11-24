@@ -30,16 +30,16 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
   Go takes a `context.Context` and classifies a dead context as a transport
   error that routes into the fail mode WITHOUT asking (D17). BEAM has no
   per-call cancellation context threaded through this gate; timeouts are owned by
-  the Finch transport (a `:deadline` transport error) and the injected
-  `deadline_ns`. So this gate takes no context, and `describe_error/1` classifies
-  transport errors (`:connect`, `:deadline`, `:transport`) plus generic terms.
+  the decision dependency (a `:deadline` `DecideError` when no `DecideResponse`
+  log arrives in budget) and the injected `deadline_ns`. So this gate takes no
+  context, and `describe_error/1` classifies `DecideError` kinds (`:deadline`,
+  `:cancelled`, `:transport`) plus generic terms.
   """
 
   alias Sentinel.Model.V1.{EventFilter, FailMode, ProducerEvent, SpecificationFilter}
   alias Sentinel.Probe.V1.{DecideRequest, DecideResponse, SpecificationDecision}
 
-  alias Sentinel.Probe.SDK.Client.Transport
-  alias Sentinel.Probe.SDK.Enforcement.Budget
+  alias Sentinel.Probe.SDK.Enforcement.{Budget, DecideError}
   alias Sentinel.Probe.SDK.Internal.SpecMatch
   alias Sentinel.Probe.SDK.Otlp.Receiver
 
@@ -98,7 +98,7 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
 
     * `:decide` — reads the `DecideResponse` for this request. In production this
       is `decide_from_logs/1`, which waits on the OTLP log receiver and does not
-      call Connect. Tests may pass a stub. Returns `{:ok, DecideResponse.t()}`
+      call the Decide RPC. Tests may pass a stub. Returns `{:ok, DecideResponse.t()}`
       or `{:error, term}`.
     * `:now_monotonic_ns` — reads the host's monotonic clock. Required whenever
       `deadline_ns` is set.
@@ -138,7 +138,7 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
   @doc """
   Decision dependency that reads a `DecideResponse` from the OTLP log receiver.
 
-  The gate does not call Connect. When no matching log is stored before the
+  The gate does not call the Decide RPC. When no matching log is stored before the
   remaining budget, the dependency returns a deadline error and the gate
   applies the aggregate fail mode, the same path as a transport timeout.
   Unspecified action is rejected by the receiver and never becomes a permit.
@@ -155,7 +155,7 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
 
         {:error, :timeout} ->
           {:error,
-           %Transport.Error{
+           %DecideError{
              kind: :deadline,
              message: "no DecideResponse log arrived before the budget elapsed"
            }}
@@ -352,24 +352,21 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
   defp enforceable?(_), do: false
 
   @doc """
-  Renders a transport failure for the audit record, distinguishing a deadline
-  from a Connect status so an operator can tell "the host gave up" from "the
-  endpoint said no". Every error class still routes into the fail mode.
+  Renders a transport failure for the audit record, distinguishing a deadline or
+  cancellation from any other failure so an operator can tell "the host gave up"
+  from "the decision never arrived". Every error class still routes into the
+  fail mode.
   """
   @spec describe_error(term()) :: String.t()
-  def describe_error(%Transport.Error{kind: :deadline, message: message}) do
+  def describe_error(%DecideError{kind: :deadline, message: message}) do
     "context-deadline-exceeded: " <> message
   end
 
-  def describe_error(%Transport.Error{kind: :cancelled, message: message}) do
+  def describe_error(%DecideError{kind: :cancelled, message: message}) do
     "context-canceled: " <> message
   end
 
-  def describe_error(%Transport.Error{kind: :connect, code: code, message: message}) do
-    "connect-" <> Atom.to_string(code) <> ": " <> message
-  end
-
-  def describe_error(%Transport.Error{kind: :transport, message: message}) do
+  def describe_error(%DecideError{kind: :transport, message: message}) do
     "transport-error: " <> message
   end
 

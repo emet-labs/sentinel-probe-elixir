@@ -3,7 +3,7 @@ defmodule Sentinel.Probe.SDK.GateTest do
 
   import Sentinel.Probe.SDK.TestHelpers
 
-  alias Sentinel.Probe.SDK.Client.Transport
+  alias Sentinel.Probe.SDK.Enforcement.DecideError
   alias Sentinel.Probe.SDK.Enforcement.Gate
   alias Sentinel.Probe.SDK.MockDecider
 
@@ -595,8 +595,8 @@ defmodule Sentinel.Probe.SDK.GateTest do
     assert hd(outcome.specifications).unresolved_reason == :UNRESOLVED_REASON_TIMEOUT
   end
 
-  test "a deadline transport error is classified distinctly from a Connect code" do
-    mock = MockDecider.new(error: %Transport.Error{kind: :deadline, message: "host gave up"})
+  test "a deadline DecideError is classified distinctly from a transport error" do
+    mock = MockDecider.new(error: %DecideError{kind: :deadline, message: "host gave up"})
 
     outcome =
       gate(
@@ -608,24 +608,6 @@ defmodule Sentinel.Probe.SDK.GateTest do
 
     assert outcome.kind == :fail_open_permit
     assert String.starts_with?(outcome.reason, "context-deadline-exceeded")
-  end
-
-  test "a Connect error is classified with its code for auditability" do
-    mock =
-      MockDecider.new(
-        error: %Transport.Error{kind: :connect, code: :unavailable, message: "endpoint down"}
-      )
-
-    outcome =
-      gate(
-        make_event(test_kind()),
-        make_filter(test_epoch(), [ask_and_block_spec()]),
-        10000,
-        make_deps(mock, 0, nil)
-      )
-
-    assert outcome.kind == :fail_open_permit
-    assert String.starts_with?(outcome.reason, "connect-unavailable")
   end
 
   test "kind_to_string renders the hyphenated audit form" do

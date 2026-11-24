@@ -5,7 +5,7 @@ defmodule Sentinel.Probe.SDK do
   Delegates to the per-concern modules; a host wires them together. See the
   README for the module map. Trace export and the log receiver are the Probe
   wire: OTLP/HTTP protobuf. The gate reads `DecideResponse` logs and does not
-  call Connect.
+  call the Decide RPC.
   """
 
   # Filter projection (ADR-0006).

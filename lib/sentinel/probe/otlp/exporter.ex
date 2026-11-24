@@ -4,7 +4,7 @@ defmodule Sentinel.Probe.SDK.Otlp.Exporter do
 
   Traces go to `/v1/traces` and producer completeness goes to `/v1/logs`,
   both with `Content-Type: application/x-protobuf` and
-  `x-sentinel-source-handle`. This path does not call Connect.
+  `x-sentinel-source-handle`. This path does not call the Decide RPC.
   """
 
   alias Sentinel.Model.V1.ProducerCompletenessSignal
