@@ -58,6 +58,12 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
   ## Options
 
     * `:endpoint`, `:source_handle` (or `:otlp` as `%{endpoint:, source_handle:}`) — required.
+    * `:bearer_token` (or `bearer_token` in the `:otlp` map) — the client credential this
+      Probe presents as `Authorization: Bearer` when Sentinel requires API authentication
+      (`SENTINEL_API_TOKENS_FILE`, #457). Omit it for a loopback Sentinel without a token
+      file. A blank or non-`b64token` value raises `ArgumentError` in `start_link/1`. It is
+      passed to `:post` as `opts[:bearer_token]` and kept behind a closure in the state, so
+      `:sys.get_state/1` and crash reports do not print it.
     * `:sequence` — the allocator whose slots are marked. Without it nothing is marked.
     * `:resource_attributes` — `[{key, value}]` OTLP Resource attributes.
     * `:on_error` — `(term -> term)` for each failure; a raise inside it is ignored.
@@ -82,7 +88,7 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
 
   alias Sentinel.Probe.SDK.Emission.Sequence
   alias Sentinel.Probe.SDK.Internal.ErrorLog
-  alias Sentinel.Probe.SDK.Otlp.{Exporter, Heartbeat, Http, PartialSuccess}
+  alias Sentinel.Probe.SDK.Otlp.{Bearer, Exporter, Heartbeat, Http, PartialSuccess}
 
   # The Probe SDK retry policy: HTTP statuses worth another attempt (a transport error is too).
   @retryable_statuses [408, 425, 429, 500, 502, 503, 504]
@@ -322,7 +328,7 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
 
   defp post(batch, config) do
     spans = Enum.map(batch, & &1.span)
-    opts = [resource_attributes: config.resource_attributes]
+    opts = [resource_attributes: config.resource_attributes] ++ config.bearer.()
     config.post.(config.endpoint, config.source_handle, spans, opts)
   rescue
     error -> {:error, {:exception, error}}
@@ -458,10 +464,12 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
 
   defp config!(opts) do
     {endpoint, handle} = target!(opts)
+    bearer = bearer!(opts)
 
     %{
       endpoint: endpoint,
       source_handle: handle,
+      bearer: bearer,
       sequence: Keyword.get(opts, :sequence),
       resource_attributes: Keyword.get(opts, :resource_attributes, []),
       on_error: Keyword.get(opts, :on_error),
@@ -477,6 +485,21 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
       sleep: Keyword.get(opts, :sleep, &Process.sleep/1),
       post: Keyword.get(opts, :post, &Exporter.export_traces/4)
     }
+  end
+
+  # The token, validated, behind a closure: inspecting the state shows a
+  # function, not the credential.
+  defp bearer!(opts) do
+    token =
+      case Keyword.get(opts, :otlp) do
+        %{bearer_token: token} -> token
+        _ -> Keyword.get(opts, :bearer_token)
+      end
+
+    case Bearer.headers!(token) do
+      [] -> fn -> [] end
+      _ -> fn -> [bearer_token: token] end
+    end
   end
 
   defp target!(opts) do

@@ -924,6 +924,135 @@ defmodule Sentinel.Probe.SDK.HardeningTest do
       assert Http.format_error({:transport, :closed}) == "{:transport, :closed}"
     end
   end
+
+  # -- bearer token (#705) --------------------------------------------------------
+
+  describe "bearer token" do
+    @refused ["", "  ", "two words", "a=b", "===", "tok\r\nx-evil: 1"]
+
+    test "no token sends no authorization header", %{sequence: sequence} do
+      config =
+        config(sequence, %{
+          otlp: %{endpoint: sentinel(200), source_handle: "h"},
+          name: "no-bearer-#{System.unique_integer([:positive])}"
+        })
+
+      {:ok, _pid, config} = Processor.start_link(config)
+      assert Processor.on_end(started(event_span(), config), config) == true
+      assert :ok = Processor.force_flush(config)
+      assert_received {:request, header, _request}
+      refute header =~ ~r/authorization/i
+    end
+
+    test "the processor's token reaches /v1/traces beside the source handle", %{
+      sequence: sequence
+    } do
+      config =
+        config(sequence, %{
+          otlp: %{endpoint: sentinel(200), source_handle: "h", bearer_token: " probe-token "},
+          name: "bearer-#{System.unique_integer([:positive])}"
+        })
+
+      {:ok, _pid, config} = Processor.start_link(config)
+      assert Processor.on_end(started(event_span(), config), config) == true
+      assert :ok = Processor.force_flush(config)
+      assert_received {:request, header, _request}
+      assert header =~ "POST /v1/traces"
+      assert header =~ "authorization: Bearer probe-token\r\n"
+      assert header =~ "x-sentinel-source-handle: h"
+    end
+
+    test "the heartbeat's token reaches /v1/logs", %{sequence: sequence} do
+      {:ok, heartbeat} =
+        Heartbeat.start_link(
+          sequence: sequence,
+          interval_ms: 0,
+          otlp: %{endpoint: sentinel(200), source_handle: "h", bearer_token: "a-b.c_d~e+f/g=="}
+        )
+
+      assert [%{accepted: true}] = Heartbeat.report(heartbeat)
+      assert_received {:request, header, _request}
+      assert header =~ "POST /v1/logs"
+      assert header =~ "authorization: Bearer a-b.c_d~e+f/g==\r\n"
+      assert header =~ "x-sentinel-source-handle: h"
+    end
+
+    test "the async exporter hands the token to :post and keeps it out of its state", %{
+      sequence: sequence
+    } do
+      test = self()
+
+      exporter =
+        exporter(sequence,
+          bearer_token: "probe-token",
+          post: fn _, _, _, opts ->
+            send(test, {:post_opts, opts})
+            {:ok, ""}
+          end
+        )
+
+      AsyncExporter.submit(exporter, item(sequence))
+      assert :ok = AsyncExporter.flush(exporter)
+      assert_received {:post_opts, opts}
+      assert opts[:bearer_token] == "probe-token"
+      refute inspect(:sys.get_state(exporter), limit: :infinity) =~ "probe-token"
+    end
+
+    test "a blank or non-b64token value is refused without echoing it", %{sequence: sequence} do
+      for token <- @refused do
+        message = fn fun -> assert_raise(ArgumentError, fun).message end
+
+        messages = [
+          message.(fn ->
+            AsyncExporter.start_link(endpoint: "http://x", source_handle: "h", bearer_token: token)
+          end),
+          message.(fn ->
+            Heartbeat.start_link(
+              sequence: sequence,
+              interval_ms: 0,
+              otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: token}
+            )
+          end),
+          message.(fn ->
+            Processor.start_link(
+              config(sequence, %{
+                async: false,
+                otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: token}
+              })
+            )
+          end)
+        ]
+
+        for shown <- messages do
+          assert shown =~ "bearer token must"
+          if String.trim(token) != "", do: refute(shown =~ String.trim(token))
+        end
+      end
+    end
+
+    test "a token beside a custom heartbeat :send is refused", %{sequence: sequence} do
+      error =
+        assert_raise ArgumentError, fn ->
+          Heartbeat.start_link(
+            sequence: sequence,
+            interval_ms: 0,
+            send: fn _ -> :ok end,
+            otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: "probe-token"}
+          )
+        end
+
+      assert error.message =~ "bearer-token-unused"
+      refute error.message =~ "probe-token"
+
+      assert {:ok, _heartbeat} =
+               Heartbeat.start_link(
+                 sequence: sequence,
+                 interval_ms: 0,
+                 send: fn _ -> :ok end,
+                 otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: nil}
+               )
+    end
+  end
 end
 
 defmodule Sentinel.Probe.SDK.FilterAcknowledgementTest do

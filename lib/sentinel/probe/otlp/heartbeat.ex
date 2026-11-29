@@ -41,7 +41,11 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
       `:ok` or `{:ok, _}`, or a raise, is a signal Sentinel did not accept.
     * `:otlp` — `%{endpoint: origin, source_handle: handle}`; the default send
       posts to `/v1/logs` through `Sentinel.Probe.SDK.Otlp.Exporter`. One of
-      `:send` and `:otlp` is required.
+      `:send` and `:otlp` is required. An optional `bearer_token` in the map is
+      the client credential this Probe presents as `Authorization: Bearer` when
+      Sentinel requires API authentication (`SENTINEL_API_TOKENS_FILE`, #457).
+      A blank or non-`b64token` value raises `ArgumentError`, and so does a
+      `bearer_token` beside a custom `:send`, which would never present it.
     * `:filter_epoch` — `(-> integer | nil)`, the acknowledged Filter epoch, for
       example `fn -> FilterStore.epoch(store) end`. `nil` is sent as `0`.
     * `:now` — `(-> integer)` Unix nanoseconds. Defaults to
@@ -67,7 +71,7 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
   alias Sentinel.Model.V1.{OccurrenceTime, ProducerCompletenessSignal}
   alias Sentinel.Probe.SDK.Emission.{Sequence, SequenceError}
   alias Sentinel.Probe.SDK.Int128
-  alias Sentinel.Probe.SDK.Otlp.Exporter
+  alias Sentinel.Probe.SDK.Otlp.{Bearer, Exporter}
 
   @default_interval_ms 15_000
   @min_interval_ms 1_000
@@ -475,12 +479,18 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
 
   defp send_function(opts) do
     case {Keyword.get(opts, :send), Keyword.get(opts, :otlp)} do
+      {send, %{bearer_token: token}} when is_function(send, 1) and token != nil ->
+        raise ArgumentError, "bearer-token-unused: a custom :send never presents bearer_token"
+
       {send, _} when is_function(send, 1) ->
         send
 
-      {nil, %{endpoint: endpoint, source_handle: handle}}
+      {nil, %{endpoint: endpoint, source_handle: handle} = otlp}
       when is_binary(endpoint) and is_binary(handle) ->
-        fn signal -> Exporter.export_completeness(endpoint, handle, signal) end
+        token = Map.get(otlp, :bearer_token)
+        _ = Bearer.headers!(token)
+        export_opts = if token == nil, do: [], else: [bearer_token: token]
+        fn signal -> Exporter.export_completeness(endpoint, handle, signal, export_opts) end
 
       _ ->
         raise ArgumentError, "a :send function or an :otlp endpoint and source handle is required"

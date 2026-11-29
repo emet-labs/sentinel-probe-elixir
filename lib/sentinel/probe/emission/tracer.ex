@@ -89,11 +89,17 @@ defmodule Sentinel.Probe.SDK.Emission.Tracer do
   Exports a producer completeness signal as an OTLP log to `endpoint <> "/v1/logs"`.
 
   The log's `sentinel.payload.type` is `sentinel.model.v1.ProducerCompletenessSignal`
-  and `sentinel.source_handle` equals `source_handle`.
+  and `sentinel.source_handle` equals `source_handle`. `opts[:bearer_token]` is
+  sent as `Authorization: Bearer` (see `Sentinel.Probe.SDK.Otlp.Exporter`).
   """
-  @spec export_completeness(ProducerCompletenessSignal.t(), String.t(), String.t()) ::
+  @spec export_completeness(ProducerCompletenessSignal.t(), String.t(), String.t(), keyword()) ::
           {:ok, binary()} | {:error, term()}
-  def export_completeness(%ProducerCompletenessSignal{} = signal, endpoint, source_handle) do
-    Exporter.export_completeness(endpoint, source_handle, signal)
+  def export_completeness(
+        %ProducerCompletenessSignal{} = signal,
+        endpoint,
+        source_handle,
+        opts \\ []
+      ) do
+    Exporter.export_completeness(endpoint, source_handle, signal, opts)
   end
 end

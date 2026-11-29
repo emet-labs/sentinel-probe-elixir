@@ -30,7 +30,11 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
     * `:on_malformed_link` — `(source, span_id) -> term()` or `nil`
     * `:on_event` — `(ProducerEvent.t() -> term())` or `nil`
     * `:allocator` — `nil` or a `Sentinel.Probe.SDK.Emission.Sequence` (#461)
-    * `:otlp` — `%{endpoint: origin, source_handle: handle}`
+    * `:otlp` — `%{endpoint: origin, source_handle: handle}`, with an optional
+      `bearer_token`: the client credential this Probe presents as
+      `Authorization: Bearer` when Sentinel requires API authentication
+      (`SENTINEL_API_TOKENS_FILE`, #457). A blank or non-`b64token` value raises
+      `ArgumentError` in `start_link/1`.
     * `:resource_attributes` — `[{key, value}]` OTLP Resource attributes on every export
     * `:filter_store` — a `Sentinel.Probe.SDK.Client.FilterStore`; see "Event Filter"
     * `:allow_unattributed_remote_parent` — see "Unattributed remote parent"
@@ -115,7 +119,7 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
   alias Sentinel.Probe.SDK.Emission.{Sequence, Span, SpanToEvent}
   alias Sentinel.Probe.SDK.Filter
   alias Sentinel.Probe.SDK.Internal.ErrorLog
-  alias Sentinel.Probe.SDK.Otlp.{AsyncExporter, Exporter, Http, PartialSuccess}
+  alias Sentinel.Probe.SDK.Otlp.{AsyncExporter, Bearer, Exporter, Http, PartialSuccess}
 
   @doc """
   Starts the span processor's exporter (an optional processor callback the OTel
@@ -126,6 +130,8 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
   def start_link(config) when is_map(config) do
     case config do
       %{otlp: %{endpoint: _, source_handle: _} = otlp} when not is_map_key(config, :exporter) ->
+        _ = Bearer.headers!(Map.get(otlp, :bearer_token))
+
         if Map.get(config, :async, true) == false,
           do: idle(config),
           else: start_exporter(config, otlp)
@@ -429,8 +435,10 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
 
   defp export_otlp(config, span) do
     case config[:otlp] do
-      %{endpoint: endpoint, source_handle: source_handle} ->
-        opts = [resource_attributes: config[:resource_attributes] || []]
+      %{endpoint: endpoint, source_handle: source_handle} = otlp ->
+        opts =
+          [resource_attributes: config[:resource_attributes] || []] ++
+            if(Map.get(otlp, :bearer_token) == nil, do: [], else: [bearer_token: otlp.bearer_token])
 
         case Exporter.export_traces(endpoint, source_handle, [span], opts) do
           {:ok, body} -> accepted(config, body)
