@@ -8,7 +8,7 @@ defmodule Sentinel.Probe.SDK.HardeningTest do
   alias Sentinel.Model.V1.{EventFilter, EventMatch, SpecificationFilter}
   alias Sentinel.Probe.SDK.Client.FilterStore
   alias Sentinel.Probe.SDK.Emission.{Processor, Sequence, Span}
-  alias Sentinel.Probe.SDK.Otlp.{AsyncExporter, Codec, Heartbeat, Http, Receiver, Wire}
+  alias Sentinel.Probe.SDK.Otlp.{AsyncExporter, Bearer, Codec, Heartbeat, Http, Receiver, Wire}
   alias Sentinel.Probe.SDK.Propagation
 
   @start_ms 1_794_000_000_000
@@ -994,7 +994,7 @@ defmodule Sentinel.Probe.SDK.HardeningTest do
       AsyncExporter.submit(exporter, item(sequence))
       assert :ok = AsyncExporter.flush(exporter)
       assert_received {:post_opts, opts}
-      assert opts[:bearer_token] == "probe-token"
+      assert Bearer.reveal(opts[:bearer_token]) == "probe-token"
       refute inspect(:sys.get_state(exporter), limit: :infinity) =~ "probe-token"
     end
 
@@ -1051,6 +1051,164 @@ defmodule Sentinel.Probe.SDK.HardeningTest do
                  send: fn _ -> :ok end,
                  otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: nil}
                )
+    end
+  end
+
+  # -- bearer token redaction (#717) -------------------------------------------------
+
+  describe "bearer token redaction" do
+    # Recognisable in any output that carries it.
+    @leak "sentinel-leak-canary-717"
+    @inspect_opts [
+      [],
+      [limit: :infinity, printable_limit: :infinity],
+      [structs: false, limit: :infinity, printable_limit: :infinity]
+    ]
+
+    defp refute_leak(term) do
+      for opts <- @inspect_opts do
+        shown = inspect(term, opts)
+        refute shown =~ @leak, "leaked with #{inspect(opts)}: #{shown}"
+        refute shown =~ Base.encode64(@leak)
+        refute shown =~ Base.encode16(@leak, case: :lower)
+      end
+    end
+
+    test "a Secret never prints its token but still presents it" do
+      secret = Bearer.secret(" #{@leak} ")
+      assert inspect(secret) == "#Sentinel.Probe.SDK.Otlp.Bearer.Secret<redacted>"
+      refute_leak(secret)
+      refute_leak(%{nested: [secret]})
+      # No String.Chars: interpolating it raises instead of printing the token.
+      assert String.Chars.impl_for(secret) == nil
+      assert Bearer.reveal(secret) == @leak
+      assert Bearer.headers!(secret) == [{"authorization", "Bearer " <> @leak}]
+      assert Bearer.secret(secret) == secret
+      assert Bearer.secret(nil) == nil
+      assert_raise ArgumentError, ~r/bearer token must/, fn -> Bearer.secret("two words") end
+    end
+
+    test "the config Processor.start_link returns and the exporter state hold no token", %{
+      sequence: sequence
+    } do
+      config =
+        config(sequence, %{
+          otlp: %{endpoint: sentinel(200), source_handle: "h", bearer_token: @leak},
+          name: "redact-#{System.unique_integer([:positive])}"
+        })
+
+      {:ok, _pid, config} = Processor.start_link(config)
+      assert %Bearer.Secret{} = config.otlp.bearer_token
+      refute_leak(config)
+      refute_leak(:sys.get_state(config.exporter))
+
+      # Positive control: the wrapped token is still presented.
+      assert Processor.on_end(started(event_span(), config), config) == true
+      assert :ok = Processor.force_flush(config)
+      assert_received {:request, header, _request}
+      assert header =~ "authorization: Bearer #{@leak}\r\n"
+    end
+
+    test "the synchronous processor path presents a wrapped token", %{sequence: sequence} do
+      config =
+        config(sequence, %{
+          async: false,
+          otlp: %{endpoint: sentinel(200), source_handle: "h", bearer_token: @leak}
+        })
+
+      {:ok, _pid, config} = Processor.start_link(config)
+      refute_leak(config)
+      assert Processor.on_end(started(event_span(), config), config) == true
+      assert_received {:request, header, _request}
+      assert header =~ "authorization: Bearer #{@leak}\r\n"
+    end
+
+    test "the heartbeat state holds no token and a Secret is presented", %{sequence: sequence} do
+      for token <- [@leak, Bearer.secret(@leak)] do
+        {:ok, heartbeat} =
+          Heartbeat.start_link(
+            sequence: sequence,
+            interval_ms: 0,
+            otlp: %{endpoint: sentinel(200), source_handle: "h", bearer_token: token}
+          )
+
+        refute_leak(:sys.get_state(heartbeat))
+        assert [%{accepted: true}] = Heartbeat.report(heartbeat)
+        assert_received {:request, header, _request}
+        assert header =~ "authorization: Bearer #{@leak}\r\n"
+      end
+    end
+
+    test "the async exporter accepts a Secret and hands :post a Secret", %{sequence: sequence} do
+      test = self()
+
+      for token <- [@leak, Bearer.secret(@leak)] do
+        exporter =
+          exporter(sequence,
+            bearer_token: token,
+            post: fn _, _, _, opts ->
+              send(test, {:post_opts, opts})
+              {:ok, ""}
+            end
+          )
+
+        refute_leak(:sys.get_state(exporter))
+        AsyncExporter.submit(exporter, item(sequence))
+        assert :ok = AsyncExporter.flush(exporter)
+        assert_received {:post_opts, opts}
+        refute_leak(opts)
+        assert Bearer.reveal(opts[:bearer_token]) == @leak
+      end
+    end
+
+    test "child specs hold the token wrapped", %{sequence: sequence} do
+      exporter_opts = [
+        endpoint: "http://x",
+        source_handle: "h",
+        bearer_token: @leak,
+        otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: @leak}
+      ]
+
+      heartbeat_opts = [
+        sequence: sequence,
+        interval_ms: 0,
+        otlp: %{endpoint: "http://x", source_handle: "h", bearer_token: @leak}
+      ]
+
+      specs = [
+        AsyncExporter.child_spec(exporter_opts),
+        Supervisor.child_spec({AsyncExporter, exporter_opts}, restart: :temporary),
+        Heartbeat.child_spec(heartbeat_opts),
+        Supervisor.child_spec({Heartbeat, heartbeat_opts}, id: :heartbeat)
+      ]
+
+      for spec <- specs, do: refute_leak(spec)
+
+      %{start: {AsyncExporter, :start_link, [wrapped]}} = hd(specs)
+      assert Bearer.reveal(wrapped[:bearer_token]) == @leak
+      assert Bearer.reveal(wrapped[:otlp].bearer_token) == @leak
+    end
+
+    test "a crashed exporter's report holds no token", %{sequence: sequence} do
+      opts = [
+        endpoint: "http://x",
+        source_handle: "h",
+        sequence: sequence,
+        retry_interval_ms: 0,
+        bearer_token: @leak
+      ]
+
+      log =
+        capture_log(fn ->
+          pid = start_supervised!(Supervisor.child_spec({AsyncExporter, opts}, restart: :temporary))
+          ref = Process.monitor(pid)
+          catch_exit(GenServer.call(pid, :not_a_request))
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+        end)
+
+      assert log =~ "terminating"
+      refute log =~ @leak
+      refute log =~ Base.encode64(@leak)
     end
   end
 end

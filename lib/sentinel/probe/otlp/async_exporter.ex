@@ -61,9 +61,11 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
     * `:bearer_token` (or `bearer_token` in the `:otlp` map) — the client credential this
       Probe presents as `Authorization: Bearer` when Sentinel requires API authentication
       (`SENTINEL_API_TOKENS_FILE`, #457). Omit it for a loopback Sentinel without a token
-      file. A blank or non-`b64token` value raises `ArgumentError` in `start_link/1`. It is
-      passed to `:post` as `opts[:bearer_token]` and kept behind a closure in the state, so
-      `:sys.get_state/1` and crash reports do not print it.
+      file. A blank or non-`b64token` value raises `ArgumentError` in `start_link/1`. A
+      binary or a `Sentinel.Probe.SDK.Otlp.Bearer.Secret`; `start_link/1` and
+      `child_spec/1` wrap a binary as a `Secret`, so the child spec, `:sys.get_state/1`
+      and supervisor and crash reports do not print it (#717). It is passed to `:post` as
+      `opts[:bearer_token]`, a `Secret` (`Sentinel.Probe.SDK.Otlp.Bearer.reveal/1` reads it).
     * `:sequence` — the allocator whose slots are marked. Without it nothing is marked.
     * `:resource_attributes` — `[{key, value}]` OTLP Resource attributes.
     * `:on_error` — `(term -> term)` for each failure; a raise inside it is ignored.
@@ -120,7 +122,11 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
 
   @doc false
   def child_spec(opts) do
-    %{id: Keyword.get(opts, :name, __MODULE__), start: {__MODULE__, :start_link, [opts]}}
+    # The stored spec holds the token wrapped, never the binary (#717).
+    %{
+      id: Keyword.get(opts, :name, __MODULE__),
+      start: {__MODULE__, :start_link, [Bearer.wrap_opts(opts)]}
+    }
   end
 
   @doc """
@@ -487,8 +493,8 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
     }
   end
 
-  # The token, validated, behind a closure: inspecting the state shows a
-  # function, not the credential.
+  # The token, validated and wrapped as a Secret, behind a closure: inspecting
+  # the state shows a function, not the credential.
   defp bearer!(opts) do
     token =
       case Keyword.get(opts, :otlp) do
@@ -496,9 +502,9 @@ defmodule Sentinel.Probe.SDK.Otlp.AsyncExporter do
         _ -> Keyword.get(opts, :bearer_token)
       end
 
-    case Bearer.headers!(token) do
-      [] -> fn -> [] end
-      _ -> fn -> [bearer_token: token] end
+    case Bearer.secret(token) do
+      nil -> fn -> [] end
+      secret -> fn -> [bearer_token: secret] end
     end
   end
 

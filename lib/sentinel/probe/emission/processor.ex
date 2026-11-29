@@ -34,7 +34,12 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
       `bearer_token`: the client credential this Probe presents as
       `Authorization: Bearer` when Sentinel requires API authentication
       (`SENTINEL_API_TOKENS_FILE`, #457). A blank or non-`b64token` value raises
-      `ArgumentError` in `start_link/1`.
+      `ArgumentError` in `start_link/1`. A binary or a
+      `Sentinel.Probe.SDK.Otlp.Bearer.Secret`; `start_link/1` returns the config
+      with it wrapped as a `Secret`, so the provider's stored processor config
+      and the exporter never hold the binary (#717). Build it with
+      `Sentinel.Probe.SDK.Otlp.Bearer.secret/1` to keep it out of the config
+      the host hands the provider as well.
     * `:resource_attributes` — `[{key, value}]` OTLP Resource attributes on every export
     * `:filter_store` — a `Sentinel.Probe.SDK.Client.FilterStore`; see "Event Filter"
     * `:allow_unattributed_remote_parent` — see "Unattributed remote parent"
@@ -123,15 +128,22 @@ defmodule Sentinel.Probe.SDK.Emission.Processor do
 
   @doc """
   Starts the span processor's exporter (an optional processor callback the OTel
-  provider calls). Returns the config with `:exporter` set. Without `:otlp`, or
+  provider calls). Returns the config with `:exporter` set and any
+  `otlp.bearer_token` wrapped as a `Sentinel.Probe.SDK.Otlp.Bearer.Secret`. Without `:otlp`, or
   with `async: false` or an `:exporter` already given, nothing is exported
   from here and an idle process stands in.
   """
   def start_link(config) when is_map(config) do
+    # Validates the token and wraps it as a Secret, so the config returned to
+    # the provider holds no binary (#717).
+    config =
+      case config do
+        %{otlp: %{} = otlp} -> %{config | otlp: Bearer.wrap_map(otlp)}
+        _ -> config
+      end
+
     case config do
       %{otlp: %{endpoint: _, source_handle: _} = otlp} when not is_map_key(config, :exporter) ->
-        _ = Bearer.headers!(Map.get(otlp, :bearer_token))
-
         if Map.get(config, :async, true) == false,
           do: idle(config),
           else: start_exporter(config, otlp)

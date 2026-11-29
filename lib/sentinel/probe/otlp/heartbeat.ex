@@ -45,7 +45,9 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
       the client credential this Probe presents as `Authorization: Bearer` when
       Sentinel requires API authentication (`SENTINEL_API_TOKENS_FILE`, #457).
       A blank or non-`b64token` value raises `ArgumentError`, and so does a
-      `bearer_token` beside a custom `:send`, which would never present it.
+      `bearer_token` beside a custom `:send`, which would never present it. A
+      binary or a `Sentinel.Probe.SDK.Otlp.Bearer.Secret`; `child_spec/1` and the
+      process state hold it wrapped, so neither prints it (#717).
     * `:filter_epoch` — `(-> integer | nil)`, the acknowledged Filter epoch, for
       example `fn -> FilterStore.epoch(store) end`. `nil` is sent as `0`.
     * `:now` — `(-> integer)` Unix nanoseconds. Defaults to
@@ -111,6 +113,12 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
   @doc "The default report interval in milliseconds."
   @spec default_interval_ms :: pos_integer()
   def default_interval_ms, do: @default_interval_ms
+
+  @doc false
+  def child_spec(opts) do
+    # The stored spec holds the token wrapped, never the binary (#717).
+    %{id: __MODULE__, start: {__MODULE__, :start_link, [Bearer.wrap_opts(opts)]}}
+  end
 
   @doc "Starts a heartbeat. Raises `ArgumentError` for invalid options."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -487,9 +495,13 @@ defmodule Sentinel.Probe.SDK.Otlp.Heartbeat do
 
       {nil, %{endpoint: endpoint, source_handle: handle} = otlp}
       when is_binary(endpoint) and is_binary(handle) ->
-        token = Map.get(otlp, :bearer_token)
-        _ = Bearer.headers!(token)
-        export_opts = if token == nil, do: [], else: [bearer_token: token]
+        # Validated and wrapped: the closure holds a Secret, not the binary (#717).
+        export_opts =
+          case Bearer.secret(Map.get(otlp, :bearer_token)) do
+            nil -> []
+            secret -> [bearer_token: secret]
+          end
+
         fn signal -> Exporter.export_completeness(endpoint, handle, signal, export_opts) end
 
       _ ->

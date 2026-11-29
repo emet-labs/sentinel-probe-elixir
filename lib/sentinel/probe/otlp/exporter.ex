@@ -23,7 +23,8 @@ defmodule Sentinel.Probe.SDK.Otlp.Exporter do
   request's Resource. `opts[:bearer_token]` is the client credential this Probe
   presents as `Authorization: Bearer` when Sentinel requires API authentication
   (`SENTINEL_API_TOKENS_FILE`, #457); omit it for a loopback Sentinel without a
-  token file. A blank or non-`b64token` value raises `ArgumentError`. A non-2xx response is `{:error, {:http_status, status,
+  token file. It is a binary or a `Sentinel.Probe.SDK.Otlp.Bearer.Secret`
+  (#717). A blank or non-`b64token` value raises `ArgumentError`. A non-2xx response is `{:error, {:http_status, status,
   body}}` with the response body (a 429 or 503 that sent a usable `Retry-After`
   is `{:http_status, status, body, %{retry_after_ms: ms}}`); `Sentinel.Probe.SDK.Otlp.Http.format_error/1`
   renders it for logs.
