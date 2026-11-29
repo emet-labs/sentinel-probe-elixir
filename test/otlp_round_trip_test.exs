@@ -103,10 +103,8 @@ defmodule Sentinel.Probe.SDK.OtlpRoundTripTest do
       assert {:ok, _} = Tracer.export_completeness(signal, origin(number), service)
     end
 
-    body =
-      Jason.encode!(%{
-        observed_at: %{sentinel_clock_id: "sentinel", nanoseconds: @start}
-      })
+    # Sentinel assigns the publication instant (#457).
+    body = "{}"
 
     assert {:ok, _} =
              Http.post(origin(number), "/v1/filters/bootstrap-cat1", [], body,
