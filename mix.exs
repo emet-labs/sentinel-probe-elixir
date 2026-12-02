@@ -1,7 +1,7 @@
 defmodule Sentinel.Probe.SDK.MixProject do
   use Mix.Project
 
-  @version "0.2.0"
+  @version "0.1.0"
   @source_url "https://github.com/emet-labs/sentinel"
 
   def project do
@@ -40,8 +40,9 @@ defmodule Sentinel.Probe.SDK.MixProject do
 
   defp deps do
     [
-      # Generated proto types. Pinned ~> 0.17.0 to pick up the fix for
+      # Generated proto types. Floor ~> 0.17.0 picks up the fix for
       # GHSA-rv48-qqj5-crxg (CVE-2026-54451); see tools/build-protoc-gen-elixir.sh.
+      # Stay on 0.17.1+ within this range: EEF-CVE-2026-104635 (JSON decoding recursion).
       {:protobuf, "~> 0.17.0"},
       # JSON for the source-tier deployment config and the shared test vectors.
       {:jason, "~> 1.4"},
