@@ -1,6 +1,8 @@
 defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
   use ExUnit.Case, async: true
 
+  alias Sentinel.Probe.SDK.ConformanceReport
+
   alias Sentinel.Model.V1.{
     EventFilter,
     EventMatch,
@@ -29,7 +31,7 @@ defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
   test "manifest suite registry fails closed" do
     manifest = @root |> Path.join("manifest-v1.json") |> File.read!() |> Jason.decode!()
 
-    assert manifest["format_version"] == "1.5.0"
+    assert manifest["format_version"] == "1.6.0"
 
     assert Enum.map(manifest["suites"], & &1["kind"]) == [
              "spec_match",
@@ -109,15 +111,19 @@ defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
     assert suite["kind"] == "int128"
     assert Enum.uniq_by(suite["cases"], & &1["id"]) == suite["cases"]
 
-    for vector <- suite["cases"] do
-      {value, ""} = Integer.parse(vector["value"])
-      {high, ""} = Integer.parse(vector["high"])
-      {low, ""} = Integer.parse(vector["low"])
-      encoded = Int128Codec.from_int(value)
-      assert encoded.high == high, vector["id"]
-      assert encoded.low == low, vector["id"]
-      assert Int128Codec.to_int(%Int128{high: high, low: low}) == value, vector["id"]
-    end
+    executed =
+      for vector <- suite["cases"] do
+        {value, ""} = Integer.parse(vector["value"])
+        {high, ""} = Integer.parse(vector["high"])
+        {low, ""} = Integer.parse(vector["low"])
+        encoded = Int128Codec.from_int(value)
+        assert encoded.high == high, vector["id"]
+        assert encoded.low == low, vector["id"]
+        assert Int128Codec.to_int(%Int128{high: high, low: low}) == value, vector["id"]
+        vector["id"]
+      end
+
+    ConformanceReport.write("int128", "vectors", suite["format_version"], executed)
   end
 
   test "SpecMatch follows shared vectors" do
@@ -125,21 +131,25 @@ defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
     assert suite["kind"] == "spec_match"
     assert Enum.uniq_by(suite["cases"], & &1["id"]) == suite["cases"]
 
-    for vector <- suite["cases"] do
-      fixture_match = vector["specification_filter"]["event_match"]
+    executed =
+      for vector <- suite["cases"] do
+        fixture_match = vector["specification_filter"]["event_match"]
 
-      event_match =
-        if fixture_match do
-          %EventMatch{
-            event_kinds: fixture_match["event_kinds"],
-            projected_attribute_keys: fixture_match["projected_attribute_keys"]
-          }
-        end
+        event_match =
+          if fixture_match do
+            %EventMatch{
+              event_kinds: fixture_match["event_kinds"],
+              projected_attribute_keys: fixture_match["projected_attribute_keys"]
+            }
+          end
 
-      spec = %SpecificationFilter{event_match: event_match}
-      event = %ProducerEvent{kind: vector["producer_event"]["kind"]}
-      assert SpecMatch.selects?(spec, event) == vector["expected"], vector["id"]
-    end
+        spec = %SpecificationFilter{event_match: event_match}
+        event = %ProducerEvent{kind: vector["producer_event"]["kind"]}
+        assert SpecMatch.selects?(spec, event) == vector["expected"], vector["id"]
+        vector["id"]
+      end
+
+    ConformanceReport.write("spec_match", "vectors", suite["format_version"], executed)
   end
 
   test "enforcement scenarios execute the production gate" do
@@ -152,103 +162,114 @@ defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
       "unspecified" => :DECISION_ACTION_UNSPECIFIED
     }
 
-    for vector <- suite["cases"] do
-      accepted =
-        Map.new((vector["filter"] && vector["filter"]["specifications"]) || [], fn fixture ->
-          mode =
-            if fixture["accepted_fail_mode"] == "closed",
-              do: :FAIL_MODE_CLOSED,
-              else: :FAIL_MODE_OPEN
+    executed =
+      for vector <- suite["cases"] do
+        accepted =
+          Map.new((vector["filter"] && vector["filter"]["specifications"]) || [], fn fixture ->
+            mode =
+              if fixture["accepted_fail_mode"] == "closed",
+                do: :FAIL_MODE_CLOSED,
+                else: :FAIL_MODE_OPEN
 
-          {fixture["id"], mode}
-        end)
+            {fixture["id"], mode}
+          end)
 
-      filter =
-        if vector["filter"] do
-          specs =
-            Enum.map(vector["filter"]["specifications"], fn fixture ->
-              %SpecificationFilter{
-                specification_id: fixture["id"],
-                fail_mode:
-                  if(fixture["fail_mode"] == "closed", do: :FAIL_MODE_CLOSED, else: :FAIL_MODE_OPEN),
-                evaluation_mode: :EVALUATION_MODE_ENFORCE,
-                readiness: :READINESS_ACTIVE,
-                latency_budget_nanoseconds: String.to_integer(fixture["latency_budget_ns"]),
-                event_match: %EventMatch{
-                  event_kinds: fixture["event_kinds"],
-                  delivery_mode:
-                    if(fixture["delivery_mode"] == "ask_and_block",
-                      do: :DELIVERY_MODE_ASK_AND_BLOCK,
-                      else: :DELIVERY_MODE_SHIP_ASYNC
-                    )
+        filter =
+          if vector["filter"] do
+            specs =
+              Enum.map(vector["filter"]["specifications"], fn fixture ->
+                %SpecificationFilter{
+                  specification_id: fixture["id"],
+                  fail_mode:
+                    if(fixture["fail_mode"] == "closed",
+                      do: :FAIL_MODE_CLOSED,
+                      else: :FAIL_MODE_OPEN
+                    ),
+                  evaluation_mode: :EVALUATION_MODE_ENFORCE,
+                  readiness: :READINESS_ACTIVE,
+                  latency_budget_nanoseconds: String.to_integer(fixture["latency_budget_ns"]),
+                  event_match: %EventMatch{
+                    event_kinds: fixture["event_kinds"],
+                    delivery_mode:
+                      if(fixture["delivery_mode"] == "ask_and_block",
+                        do: :DELIVERY_MODE_ASK_AND_BLOCK,
+                        else: :DELIVERY_MODE_SHIP_ASYNC
+                      )
+                  }
                 }
-              }
-            end)
+              end)
 
-          %EventFilter{epoch: String.to_integer(vector["filter"]["epoch"]), specifications: specs}
+            %EventFilter{epoch: String.to_integer(vector["filter"]["epoch"]), specifications: specs}
+          end
+
+        key = {:conformance, vector["id"]}
+        Process.put({key, :reads}, Enum.map(vector["clock_reads_ns"], &String.to_integer/1))
+        Process.put({key, :read_count}, 0)
+        Process.put({key, :requests}, [])
+
+        clock = fn ->
+          case Process.get({key, :reads}) do
+            [value | rest] ->
+              Process.put({key, :reads}, rest)
+              Process.put({key, :read_count}, Process.get({key, :read_count}) + 1)
+              value
+
+            [] ->
+              raise "clock script exhausted"
+          end
         end
 
-      key = {:conformance, vector["id"]}
-      Process.put({key, :reads}, Enum.map(vector["clock_reads_ns"], &String.to_integer/1))
-      Process.put({key, :read_count}, 0)
-      Process.put({key, :requests}, [])
+        decide = fn request ->
+          Process.put({key, :requests}, [request | Process.get({key, :requests})])
+          result = vector["decider"]["result"]
 
-      clock = fn ->
-        case Process.get({key, :reads}) do
-          [value | rest] ->
-            Process.put({key, :reads}, rest)
-            Process.put({key, :read_count}, Process.get({key, :read_count}) + 1)
-            value
-
-          [] ->
-            raise "clock script exhausted"
+          if result == "transport_error",
+            do: {:error, "fixture-transport-error"},
+            else: {:ok, %DecideResponse{action: actions[result]}}
         end
+
+        outcome =
+          Gate.gate(
+            %ProducerEvent{id: "fixture-event", kind: vector["event"]["kind"]},
+            filter,
+            vector["local_deadline_ns"] && String.to_integer(vector["local_deadline_ns"]),
+            %Gate.Deps{
+              decide: decide,
+              now_monotonic_ns: clock,
+              accepted_fail_mode_for: fn spec -> Map.fetch!(accepted, spec.specification_id) end
+            },
+            %Gate.Options{
+              source_handle: "fixture-source",
+              request_id: "fixture-request",
+              idempotency_key: "fixture-idempotency"
+            }
+          )
+
+        assert Gate.kind_to_string(outcome.kind) == vector["expected"]["kind"], vector["id"]
+
+        assert length(Process.get({key, :requests})) == vector["expected"]["decide_calls"],
+               vector["id"]
+
+        assert Process.get({key, :read_count}) == length(vector["clock_reads_ns"]), vector["id"]
+        assert Process.get({key, :reads}) == []
+        vector["id"]
       end
 
-      decide = fn request ->
-        Process.put({key, :requests}, [request | Process.get({key, :requests})])
-        result = vector["decider"]["result"]
-
-        if result == "transport_error",
-          do: {:error, "fixture-transport-error"},
-          else: {:ok, %DecideResponse{action: actions[result]}}
-      end
-
-      outcome =
-        Gate.gate(
-          %ProducerEvent{id: "fixture-event", kind: vector["event"]["kind"]},
-          filter,
-          vector["local_deadline_ns"] && String.to_integer(vector["local_deadline_ns"]),
-          %Gate.Deps{
-            decide: decide,
-            now_monotonic_ns: clock,
-            accepted_fail_mode_for: fn spec -> Map.fetch!(accepted, spec.specification_id) end
-          },
-          %Gate.Options{
-            source_handle: "fixture-source",
-            request_id: "fixture-request",
-            idempotency_key: "fixture-idempotency"
-          }
-        )
-
-      assert Gate.kind_to_string(outcome.kind) == vector["expected"]["kind"], vector["id"]
-
-      assert length(Process.get({key, :requests})) == vector["expected"]["decide_calls"],
-             vector["id"]
-
-      assert Process.get({key, :read_count}) == length(vector["clock_reads_ns"]), vector["id"]
-      assert Process.get({key, :reads}) == []
-    end
+    ConformanceReport.write("enforcement_gate", "vectors", suite["format_version"], executed)
   end
 
   test "otlp_signal vectors decode events and messages" do
-    suite = load("otlp-signal-v1.json", "1.1.0")
+    suite = load("otlp-signal-v1.json", "1.6.0")
     assert suite["kind"] == "otlp_signal"
     assert Enum.uniq_by(suite["cases"], & &1["id"]) == suite["cases"]
 
-    for vector <- suite["cases"] do
-      assert_otlp(vector)
-    end
+    executed =
+      for vector <- suite["cases"] do
+        assert_otlp(vector)
+        vector["id"]
+      end
+
+    ConformanceReport.write("otlp_signal", "vectors", suite["format_version"], executed)
   end
 
   defp assert_otlp(%{"signal" => "trace", "reject" => true, "path" => path}) do
@@ -311,6 +332,18 @@ defmodule Sentinel.Probe.SDK.ConformanceVectorsTest do
     assert %EventFilter{} = filter
     assert filter.epoch == String.to_integer(want["epoch"])
     assert Enum.map(filter.specifications, & &1.specification_id) == want["specification_ids"]
+  end
+
+  # An unspecified action rejects the whole export (#489): the receiver fails the waits for the
+  # request id and answers 400.
+  defp assert_otlp(%{
+         "signal" => "decide_response",
+         "reject" => true,
+         "path" => path,
+         "decide_response" => %{"request_id" => request_id}
+       }) do
+    assert {:error, {:decision_refused, ^request_id, _reason}} =
+             Codec.decode_probe_logs(otlp_bytes(path))
   end
 
   defp assert_otlp(%{"signal" => "decide_response", "path" => path, "decide_response" => want}) do

@@ -4,6 +4,8 @@ defmodule Sentinel.Probe.SDK.ConformanceSequenceCompletenessTest do
   # suite is found through the manifest.
   use ExUnit.Case, async: true
 
+  alias Sentinel.Probe.SDK.ConformanceReport
+
   alias Sentinel.Model.V1.ProducerCompletenessSignal
   alias Sentinel.Probe.SDK.Emission.{Sequence, SequenceError}
   alias Sentinel.Probe.SDK.Int128
@@ -15,7 +17,7 @@ defmodule Sentinel.Probe.SDK.ConformanceSequenceCompletenessTest do
 
   defp cases do
     manifest = read("manifest-v1.json")
-    assert manifest["format_version"] == "1.5.0"
+    assert manifest["format_version"] == "1.6.0"
     [entry] = Enum.filter(manifest["suites"], &(&1["kind"] == "sequence_completeness"))
     suite = read(entry["path"])
     assert suite["format_version"] == "1.3.0"
@@ -34,31 +36,41 @@ defmodule Sentinel.Probe.SDK.ConformanceSequenceCompletenessTest do
     scenarios = Enum.filter(cases(), &Map.has_key?(&1, "steps"))
     assert scenarios != []
 
-    for vector <- scenarios do
-      world = start_world(vector["id"], vector["start"])
+    executed =
+      for vector <- scenarios do
+        world = start_world(vector["id"], vector["start"])
 
-      vector["steps"]
-      |> Enum.with_index()
-      |> Enum.reduce(world, fn {step, index}, world ->
-        step(world, step, "#{vector["id"]} step #{index} #{step["op"]}")
-      end)
-    end
+        vector["steps"]
+        |> Enum.with_index()
+        |> Enum.reduce(world, fn {step, index}, world ->
+          step(world, step, "#{vector["id"]} step #{index} #{step["op"]}")
+        end)
+
+        vector["id"]
+      end
+
+    ConformanceReport.write("sequence_completeness", "scenarios", "1.3.0", executed)
   end
 
   test "sequence_completeness partial-success cases decode rejected_spans" do
     responses = Enum.filter(cases(), &Map.has_key?(&1, "response_hex"))
     assert responses != []
 
-    for vector <- responses do
-      body = Base.decode16!(vector["response_hex"], case: :lower)
+    executed =
+      for vector <- responses do
+        body = Base.decode16!(vector["response_hex"], case: :lower)
 
-      if vector["undecodable"] == true do
-        assert {:error, _} = PartialSuccess.rejected_spans(body), vector["id"]
-      else
-        assert PartialSuccess.rejected_spans(body) == {:ok, uint(vector["rejected_spans"])},
-               vector["id"]
+        if vector["undecodable"] == true do
+          assert {:error, _} = PartialSuccess.rejected_spans(body), vector["id"]
+        else
+          assert PartialSuccess.rejected_spans(body) == {:ok, uint(vector["rejected_spans"])},
+                 vector["id"]
+        end
+
+        vector["id"]
       end
-    end
+
+    ConformanceReport.write("sequence_completeness", "partial-success", "1.3.0", executed)
   end
 
   # The world is one allocator and one heartbeat over an injected clock,
