@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `Sentinel.Probe.SDK.Otlp.EpochState.take/1` and `save/3` keep the sealed Sequence Epoch in a
+  file across a clean restart, so it needs no `rearm-activation` (EME-532).
+
 ### Breaking
 
 - `Receiver.await_decision/3` can return two new errors (#536): `{:error, :closed}` for a
