@@ -7,8 +7,10 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
 
   `POST /v1/logs` decodes `Verdict`, `EventFilter`, and `DecideResponse`.
   The body is protobuf bytes. Identity and gzip are accepted. An unspecified
-  decision action is an error and is not delivered to the gate. An empty
-  export stores nothing.
+  decision action is an error and is not delivered to the gate: the export is
+  refused with a 400, every pending decision wait for its request id fails at
+  once, and later asks for the id fail until a valid answer replaces it. An
+  empty export stores nothing.
   """
 
   use GenServer
@@ -26,6 +28,7 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
     verdicts: [],
     filters: [],
     decisions: %{},
+    decision_errors: %{},
     waiters: %{},
     filter_store: nil,
     writer_monitor: nil,
@@ -60,7 +63,11 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
     GenServer.start_link(__MODULE__, opts)
   end
 
-  @doc "Stops the receiver and closes the socket."
+  @doc """
+  Stops the receiver and closes the socket. A pending `await_decision/3` returns
+  `{:error, :closed}`, and so does a later one: the stored answers go with the
+  process.
+  """
   @spec stop(GenServer.server()) :: :ok
   def stop(server), do: GenServer.stop(server)
 
@@ -83,18 +90,28 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
   @doc """
   Returns the `DecideResponse` stored for `request_id`.
 
-  `timeout_ms` of `0` or less does not wait: a response that is already stored
-  is returned, and a missing one is `{:error, :timeout}`. A positive timeout
-  waits only until that budget, then times out. The gate uses this instead of
-  the Decide RPC.
+  A stored response (the latest for the id) is returned at once and kept for
+  later asks. A refused one (an unspecified action) is
+  `{:error, {:decision_refused, reason}}` until a valid answer replaces it.
+  `timeout_ms` of `0` or less does not wait: a missing response is
+  `{:error, :timeout}`. A positive timeout waits only until that budget, then
+  times out; any number of asks may wait on one id. A stopped receiver is
+  `{:error, :closed}`, for a pending ask and a later one. The gate uses this
+  instead of the Decide RPC.
   """
   @spec await_decision(GenServer.server(), String.t(), integer()) ::
-          {:ok, struct()} | {:error, :timeout}
+          {:ok, struct()} | {:error, :timeout | :closed | {:decision_refused, term()}}
   def await_decision(server, request_id, timeout_ms)
       when is_binary(request_id) and is_integer(timeout_ms) do
-    case GenServer.call(server, {:lookup_decision, request_id}) do
+    case lookup(server, request_id) do
       {:ok, response} ->
         {:ok, response}
+
+      {:refused, reason} ->
+        {:error, {:decision_refused, reason}}
+
+      :closed ->
+        {:error, :closed}
 
       :missing when timeout_ms <= 0 ->
         {:error, :timeout}
@@ -102,6 +119,12 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
       :missing ->
         wait(server, request_id, timeout_ms)
     end
+  end
+
+  defp lookup(server, request_id) do
+    GenServer.call(server, {:lookup_decision, request_id})
+  catch
+    :exit, _ -> :closed
   end
 
   @doc """
@@ -200,7 +223,7 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
   def handle_call(:filters, _from, state), do: {:reply, Enum.reverse(state.filters), state}
 
   def handle_call({:lookup_decision, request_id}, _from, state) do
-    {:reply, Map.fetch(state.decisions, request_id) |> normalize_lookup(), state}
+    {:reply, stored(state, request_id), state}
   end
 
   def handle_call({:attach_filter_store, store}, _from, state) do
@@ -210,18 +233,28 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
 
   def handle_call({:ingest, bytes}, _from, state) do
     case Codec.decode_probe_logs(bytes) do
-      {:ok, records} -> {:reply, :ok, apply_records(records, state)}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:ok, records} ->
+        {:reply, :ok, apply_records(records, state)}
+
+      {:error, {:decision_refused, request_id, reason} = error} ->
+        {:reply, {:error, error}, refuse(state, request_id, reason)}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
   def handle_call({:notify, request_id, waiter, ref}, _from, state) do
-    case Map.fetch(state.decisions, request_id) do
+    case stored(state, request_id) do
       {:ok, response} ->
         send(waiter, {:decision, ref, response})
         {:reply, {:ok, state.decision_timer}, state}
 
-      :error ->
+      {:refused, reason} ->
+        send(waiter, {:decision_error, ref, reason})
+        {:reply, {:ok, state.decision_timer}, state}
+
+      :missing ->
         waiters = Map.update(state.waiters, request_id, [{waiter, ref}], &[{waiter, ref} | &1])
         {:reply, {:ok, state.decision_timer}, %{state | waiters: waiters}}
     end
@@ -229,9 +262,13 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
 
   @impl true
   def handle_cast({:cancel_wait, ref}, state) do
+    # An id left with no waiter is dropped, so expired asks leave no entry behind.
     waiters =
-      Map.new(state.waiters, fn {request_id, entries} ->
-        {request_id, Enum.reject(entries, fn {_waiter, entry} -> entry == ref end)}
+      Enum.reduce(state.waiters, %{}, fn {request_id, entries}, acc ->
+        case Enum.reject(entries, fn {_waiter, entry} -> entry == ref end) do
+          [] -> acc
+          kept -> Map.put(acc, request_id, kept)
+        end
       end)
 
     {:noreply, %{state | waiters: waiters}}
@@ -265,8 +302,33 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
     end
   end
 
-  defp normalize_lookup({:ok, response}), do: {:ok, response}
-  defp normalize_lookup(:error), do: :missing
+  # A refusal is checked first: it is cleared whenever a valid answer is stored.
+  defp stored(state, request_id) do
+    case Map.fetch(state.decision_errors, request_id) do
+      {:ok, reason} ->
+        {:refused, reason}
+
+      :error ->
+        case Map.fetch(state.decisions, request_id) do
+          {:ok, response} -> {:ok, response}
+          :error -> :missing
+        end
+    end
+  end
+
+  # A refused DecideResponse whose request id matched: every pending wait for the
+  # id fails at once, and the refusal stays until a valid answer replaces it.
+  defp refuse(state, request_id, reason) do
+    state.waiters
+    |> Map.get(request_id, [])
+    |> Enum.each(fn {waiter, ref} -> send(waiter, {:decision_error, ref, reason}) end)
+
+    %{
+      state
+      | waiters: Map.delete(state.waiters, request_id),
+        decision_errors: Map.put(state.decision_errors, request_id, reason)
+    }
+  end
 
   defp apply_records(records, state) do
     Enum.reduce(records, state, fn
@@ -282,7 +344,8 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
         deliver(state.waiters[response.request_id] || [], response)
         waiters = Map.delete(state.waiters, response.request_id)
         decisions = Map.put(state.decisions, response.request_id, response)
-        %{state | decisions: decisions, waiters: waiters}
+        errors = Map.delete(state.decision_errors, response.request_id)
+        %{state | decisions: decisions, decision_errors: errors, waiters: waiters}
     end)
   end
 
@@ -291,25 +354,81 @@ defmodule Sentinel.Probe.SDK.Otlp.Receiver do
   end
 
   # Registers the waiter, then arms one timer for exactly `timeout_ms`, so an
-  # answer or expiry delivered while arming still finds the waiter.
+  # answer or expiry delivered while arming still finds the waiter. The server
+  # is monitored first, so a receiver stopped mid-wait fails the wait with
+  # `{:error, :closed}` instead of leaving the caller to exit on a dead server.
+  # The server is resolved to a pid first: `Process.monitor/1` takes no
+  # `{:global, _}` or `{:via, _, _}` name, and an unregistered name is closed.
   defp wait(server, request_id, timeout_ms) do
-    ref = make_ref()
-    {:ok, timer} = GenServer.call(server, {:notify, request_id, self(), ref})
-    disarm = timer.(timeout_ms, ref)
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) -> wait_on(pid, request_id, timeout_ms)
+      _not_running -> {:error, :closed}
+    end
+  end
 
-    receive do
-      {:decision, ^ref, response} ->
+  defp wait_on(server, request_id, timeout_ms) do
+    ref = make_ref()
+    mref = Process.monitor(server)
+
+    case notify(server, request_id, ref) do
+      {:ok, timer} ->
+        disarm = timer.(timeout_ms, ref)
+        outcome = await(server, request_id, ref, mref)
         disarm.()
         flush_timeout(ref)
+        outcome
+
+      :closed ->
+        Process.demonitor(mref, [:flush])
+        {:error, :closed}
+    end
+  end
+
+  defp notify(server, request_id, ref) do
+    GenServer.call(server, {:notify, request_id, self(), ref})
+  catch
+    :exit, _ -> :closed
+  end
+
+  defp await(server, request_id, ref, mref) do
+    receive do
+      {:decision, ^ref, response} ->
+        Process.demonitor(mref, [:flush])
         {:ok, response}
 
+      {:decision_error, ^ref, reason} ->
+        Process.demonitor(mref, [:flush])
+        {:error, {:decision_refused, reason}}
+
+      {:DOWN, ^mref, :process, _pid, _reason} ->
+        {:error, :closed}
+
       {:decision_timeout, ^ref} ->
+        Process.demonitor(mref, [:flush])
         GenServer.cast(server, {:cancel_wait, ref})
 
-        case GenServer.call(server, {:lookup_decision, request_id}) do
-          {:ok, response} -> {:ok, response}
-          :missing -> {:error, :timeout}
-        end
+        # An answer stored before this re-read still wins (an allowed difference
+        # at the instant of expiry; see the decision_wait conformance README).
+        outcome =
+          case lookup(server, request_id) do
+            {:ok, response} -> {:ok, response}
+            {:refused, reason} -> {:error, {:decision_refused, reason}}
+            _missing_or_closed -> {:error, :timeout}
+          end
+
+        # The lookup reply follows the cancel, so an answer or refusal the server
+        # sent this ref before cancelling is already here; it must not stay.
+        flush_answer(ref)
+        outcome
+    end
+  end
+
+  defp flush_answer(ref) do
+    receive do
+      {:decision, ^ref, _response} -> :ok
+      {:decision_error, ^ref, _reason} -> :ok
+    after
+      0 -> :ok
     end
   end
 

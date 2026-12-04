@@ -169,6 +169,11 @@ defmodule Sentinel.Probe.SDK.Otlp.Codec do
   and `{:decide, DecideResponse.t()}`. Completeness is not a payload this
   function returns to the Probe: that signal is Probe → Sentinel. An empty
   export is `{:ok, []}`, which is zero records and not a pass.
+
+  A `DecideResponse` whose request id matched but whose action, or one of its
+  Specification actions, is unspecified is
+  `{:error, {:decision_refused, request_id, reason}}`, so the receiver can fail
+  the decision waits for that id.
   """
   @spec decode_probe_logs(binary()) :: {:ok, [term()]} | {:error, term()}
   def decode_probe_logs(bytes) when is_binary(bytes) do
@@ -767,9 +772,12 @@ defmodule Sentinel.Probe.SDK.Otlp.Codec do
   defp classify(%{payload_type: @decide, request_id: request_id, body: body})
        when is_binary(request_id) and request_id != "" do
     with {:ok, response} <- decode_message(body, DecideResponse),
-         :ok <- request_matches(response, request_id),
-         :ok <- require_specified(response) do
-      {:ok, {:decide, response}}
+         :ok <- request_matches(response, request_id) do
+      # The request id matched, so a refusal names the decision waits it fails (#536).
+      case require_specified(response) do
+        :ok -> {:ok, {:decide, response}}
+        {:error, reason} -> {:error, {:decision_refused, request_id, reason}}
+      end
     end
   end
 

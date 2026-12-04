@@ -1,5 +1,5 @@
 defmodule Sentinel.Probe.SDK.ConformanceFilterStoreTest do
-  # The filter_store suite (manifest-v1.json, 1.4.0) through the production FilterStore.
+  # The filter_store suite (manifest-v1.json, 1.5.0) through the production FilterStore.
   # Epochs are decimal strings parsed into unbounded integers, so the full unsigned 64-bit range
   # is exact. A held Filter is compared as a term: Elixir has no reference identity.
   use ExUnit.Case, async: true
@@ -23,7 +23,7 @@ defmodule Sentinel.Probe.SDK.ConformanceFilterStoreTest do
 
   test "filter_store vectors replay the production store" do
     manifest = load("manifest-v1.json")
-    assert manifest["format_version"] == "1.4.0"
+    assert manifest["format_version"] == "1.5.0"
     assert [entry] = Enum.filter(manifest["suites"], &(&1["kind"] == "filter_store"))
     suite = load(entry["path"])
     assert suite["format_version"] == "1.2.0"

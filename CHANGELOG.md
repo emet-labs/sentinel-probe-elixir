@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Breaking
+
+- `Receiver.await_decision/3` can return two new errors (#536): `{:error, :closed}` for a
+  stopped receiver and `{:error, {:decision_refused, reason}}` for an unspecified action. A
+  `Codec.decode_probe_logs/1` refusal of a matched DecideResponse is now
+  `{:error, {:decision_refused, request_id, reason}}` instead of a bare reason atom. A caller that
+  matches these values exhaustively must add the new shapes; `Gate.decide_from_logs/1` maps both
+  to a `:transport` `DecideError`.
+
+### Changed
+
+- A DecideResponse with an unspecified action, once its request id matched, fails every pending
+  `Receiver.await_decision/3` for that id at once with `{:error, {:decision_refused, reason}}`,
+  and later asks the same way until a valid answer replaces it (#536). The codec returns
+  `{:error, {:decision_refused, request_id, reason}}` for it; the HTTP answer is still 400.
+- `Receiver.stop/1` fails a pending `await_decision/3` with `{:error, :closed}` instead of
+  leaving the caller to exit on a dead server, and an ask after stop is `{:error, :closed}`
+  (#536). `Gate.decide_from_logs/1` maps both to a `:transport` `DecideError`, so the gate
+  applies its fail mode.
+
 ## 0.2.0 - 2026-12-03
 
 Pre-MVP milestone 1.

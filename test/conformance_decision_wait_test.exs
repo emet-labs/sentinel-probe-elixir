@@ -1,9 +1,10 @@
 defmodule Sentinel.Probe.SDK.ConformanceDecisionWaitTest do
-  # The decision_wait suite (manifest-v1.json, 1.4.0) through the production log receiver and
+  # The decision_wait suite (manifest-v1.json, 1.5.0) through the production log receiver and
   # Client.log_decider. Only the receiver's `decision_timer:` is injected; it runs in the asking
   # process. `deliver` POSTs the answer golden to the receiver origin from inside the timer, and
-  # `expire` sends `{:decision_timeout, ref}`. The timer is armed in whole milliseconds. No test
-  # reads a wall clock.
+  # `expire` sends `{:decision_timeout, ref}`, and `close` calls `Receiver.stop/1` there. The
+  # timer is armed in whole milliseconds. An adapter case with `asks` asks that many times; only
+  # the first may arm. No test reads a wall clock.
   use ExUnit.Case, async: true
 
   alias Sentinel.Model.V1.{EventFilter, EventMatch, ProducerEvent, SpecificationFilter}
@@ -18,10 +19,10 @@ defmodule Sentinel.Probe.SDK.ConformanceDecisionWaitTest do
 
   defp cases do
     manifest = load("manifest-v1.json")
-    assert manifest["format_version"] == "1.4.0"
+    assert manifest["format_version"] == "1.5.0"
     assert [entry] = Enum.filter(manifest["suites"], &(&1["kind"] == "decision_wait"))
     suite = load(entry["path"])
-    assert suite["format_version"] == "1.2.0"
+    assert suite["format_version"] == "1.5.0"
     assert suite["kind"] == "decision_wait"
     assert suite["cases"] != []
     suite["cases"]
@@ -40,6 +41,7 @@ defmodule Sentinel.Probe.SDK.ConformanceDecisionWaitTest do
         case step do
           "deliver" -> deliver(receiver, answer)
           "expire" -> send(self(), {:decision_timeout, ref})
+          "close" -> Receiver.stop(receiver)
         end
       end
 
@@ -188,15 +190,18 @@ defmodule Sentinel.Probe.SDK.ConformanceDecisionWaitTest do
         remaining_transport_budget_nanoseconds: budget && String.to_integer(budget)
       }
 
-      result =
-        case decide.(request) do
-          {:ok, %{action: :DECISION_ACTION_PERMIT}} -> "permit"
-          {:ok, %{action: :DECISION_ACTION_DENY}} -> "deny"
-          {:ok, _} -> "unexpected"
-          {:error, _} -> "error"
-        end
+      for _ask <- 1..String.to_integer(vector["asks"] || "1") do
+        result =
+          case decide.(request) do
+            {:ok, %{action: :DECISION_ACTION_PERMIT}} -> "permit"
+            {:ok, %{action: :DECISION_ACTION_DENY}} -> "deny"
+            {:ok, _} -> "unexpected"
+            {:error, _} -> "error"
+          end
 
-      assert result == vector["expected"]["result"], vector["id"]
+        assert result == vector["expected"]["result"], vector["id"]
+      end
+
       assert_armed(vector)
     end
   end

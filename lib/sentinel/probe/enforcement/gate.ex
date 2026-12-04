@@ -140,8 +140,11 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
 
   The gate does not call the Decide RPC. When no matching log is stored before the
   remaining budget, the dependency returns a deadline error and the gate
-  applies the aggregate fail mode, the same path as a transport timeout.
-  Unspecified action is rejected by the receiver and never becomes a permit.
+  applies the aggregate fail mode, the same path as a transport timeout. A
+  remaining budget under 1 ms counts as elapsed and does not wait. An
+  unspecified action is refused by the receiver and fails the wait, and a
+  stopped receiver fails it too; both are `:transport` errors and take the fail
+  mode, never a permit.
   """
   @spec decide_from_logs(GenServer.server()) ::
           (DecideRequest.t() -> {:ok, DecideResponse.t()} | {:error, term()})
@@ -159,6 +162,13 @@ defmodule Sentinel.Probe.SDK.Enforcement.Gate do
              kind: :deadline,
              message: "no DecideResponse log arrived before the budget elapsed"
            }}
+
+        {:error, :closed} ->
+          {:error, %DecideError{kind: :transport, message: "log receiver closed"}}
+
+        {:error, {:decision_refused, reason}} ->
+          {:error,
+           %DecideError{kind: :transport, message: "DecideResponse refused: #{inspect(reason)}"}}
       end
     end
   end

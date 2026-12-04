@@ -59,7 +59,9 @@ defmodule Sentinel.Probe.SDK.OtlpReceiverTest do
     response = %DecideResponse{request_id: "req-unspec", action: :DECISION_ACTION_UNSPECIFIED}
     bytes = wrap(Protobuf.encode(response), Codec.decide_type(), "req-unspec")
     assert {:error, {:http_status, 400, _}} = post(receiver, bytes)
-    assert Receiver.await_decision(receiver, "req-unspec", 0) == {:error, :timeout}
+    # Remembered as a refusal for the request id, never a permit (#536).
+    assert Receiver.await_decision(receiver, "req-unspec", 0) ==
+             {:error, {:decision_refused, :unspecified_action}}
   end
 
   test "gzip and identity both deliver a decision", %{receiver: receiver} do
@@ -145,7 +147,90 @@ defmodule Sentinel.Probe.SDK.OtlpReceiverTest do
       receiver = scripted_receiver(fn _receiver, expire -> expire.() end)
       assert {:error, _} = ask(receiver, "req-none", nil)
       assert {:error, _} = ask(receiver, "req-zero", 0)
+      # A remaining budget under 1 ms counts as elapsed (#536).
+      assert {:error, %{kind: :deadline}} = ask(receiver, "req-sub-ms", 999_999)
       refute_received {:armed, _}
+    end
+
+    test "an unspecified action fails a pending wait at once, and later asks until a valid answer" do
+      receiver =
+        scripted_receiver(fn receiver, _expire ->
+          assert {:error, {:http_status, 400, _}} = post(receiver, unspecified("req-refused"))
+        end)
+
+      assert {:error, %{kind: :transport}} = ask(receiver, "req-refused", 40_000_000)
+      assert_received {:armed, 40}
+      assert_received :disarmed
+
+      assert Receiver.await_decision(receiver, "req-refused", 40) ==
+               {:error, {:decision_refused, :unspecified_action}}
+
+      refute_received {:armed, _}
+
+      post_decision!(receiver, "req-refused", :DECISION_ACTION_PERMIT)
+
+      assert {:ok, %DecideResponse{action: :DECISION_ACTION_PERMIT}} =
+               ask(receiver, "req-refused", 40_000_000)
+    end
+
+    test "a refusal for another request leaves the wait alone" do
+      receiver =
+        scripted_receiver(fn receiver, expire ->
+          assert {:error, {:http_status, 400, _}} = post(receiver, unspecified("req-other"))
+          expire.()
+        end)
+
+      assert {:error, %{kind: :deadline}} = ask(receiver, "req-mine", 40_000_000)
+    end
+
+    test "stopping the receiver fails a pending wait and does not crash the caller" do
+      receiver = scripted_receiver(fn receiver, _expire -> Receiver.stop(receiver) end)
+      assert Receiver.await_decision(receiver, "req-stopped", 40) == {:error, :closed}
+      assert_received {:armed, 40}
+      assert_received :disarmed
+      refute Process.alive?(receiver)
+
+      other = scripted_receiver(fn receiver, _expire -> Receiver.stop(receiver) end)
+      assert {:error, %{kind: :transport}} = ask(other, "req-stopped", 40_000_000)
+    end
+
+    test "a receiver named through :global still answers a wait" do
+      receiver =
+        scripted_receiver(fn receiver, _expire ->
+          post_decision!(receiver, "req-named", :DECISION_ACTION_DENY)
+        end)
+
+      name = {__MODULE__, make_ref()}
+      :yes = :global.register_name(name, receiver)
+
+      assert {:ok, %DecideResponse{action: :DECISION_ACTION_DENY}} =
+               Receiver.await_decision({:global, name}, "req-named", 40)
+    end
+
+    test "an expired wait leaves no waiter entry behind" do
+      receiver = scripted_receiver(fn _receiver, expire -> expire.() end)
+      assert {:error, %{kind: :deadline}} = ask(receiver, "req-gone", 40_000_000)
+      assert :sys.get_state(receiver).waiters == %{}
+    end
+
+    test "an ask after stop fails at once and the gate applies its fail mode" do
+      receiver = scripted_receiver(fn _receiver, expire -> expire.() end)
+      Receiver.stop(receiver)
+      assert Receiver.await_decision(receiver, "req-after-stop", 40) == {:error, :closed}
+      assert {:error, %{kind: :transport}} = ask(receiver, "req-after-stop", 40_000_000)
+      refute_received {:armed, _}
+
+      outcome =
+        Gate.gate(
+          make_event(test_kind()),
+          make_filter(test_epoch(), [ask_and_block_spec()]),
+          10_000,
+          deps(receiver),
+          options("req-after-stop")
+        )
+
+      assert outcome.kind == :fail_open_permit
+      assert String.starts_with?(outcome.reason, "transport-error")
     end
 
     test "expiry fails the ask" do
@@ -353,6 +438,11 @@ defmodule Sentinel.Probe.SDK.OtlpReceiverTest do
   defp post_decision!(receiver, request_id, action) do
     {:ok, bytes} = Codec.encode_decide(%DecideResponse{request_id: request_id, action: action})
     assert {:ok, _} = post(receiver, bytes)
+  end
+
+  defp unspecified(request_id) do
+    response = %DecideResponse{request_id: request_id, action: :DECISION_ACTION_UNSPECIFIED}
+    wrap(Protobuf.encode(response), Codec.decide_type(), request_id)
   end
 
   defp post(receiver, body) do
